@@ -18,6 +18,8 @@ pub mod unsupported;
 #[cfg(windows)]
 pub mod windows;
 #[cfg(windows)]
+mod windows_accessibility;
+#[cfg(windows)]
 mod windows_input;
 
 /// A rectangle in screen coordinates, in physical pixels.
@@ -291,12 +293,58 @@ pub struct Capture {
 }
 
 /// One node of the accessibility tree the target app exposes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AccessibilityNode {
+    /// Control type name, for example `Button` or `Edit`. An app that annotates
+    /// nothing exposes panes and custom elements instead, and a selector
+    /// matches this name ignoring case.
     pub role: String,
+    /// Name the app gives the element (a button's text, an input's label),
+    /// empty when it has none.
     pub name: String,
+    /// Automation id the app set for the element, empty when it has none.
+    pub automation_id: String,
+    /// Class name of the element, empty when it has none.
+    pub class_name: String,
+    /// Whether the element accepts input.
+    pub enabled: bool,
+    /// Whether the element holds the keyboard focus.
+    pub focused: bool,
+    /// Whether the element is scrolled or collapsed out of sight.
+    pub offscreen: bool,
+    /// Text of the element's Value pattern, when the element has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Bounds in client-area physical pixels: the same pixels a screenshot of
+    /// the window has, so a selector and a click agree.
     pub bounds: Rect,
+    /// Elements this one contains, in the order the app exposes them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<AccessibilityNode>,
+}
+
+/// What [`Backend::accessibility_tree`] should read and how much of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeRequest {
+    /// Window to read.
+    pub window: WindowHandle,
+    /// How many levels below the window element to read; `0` reads the window
+    /// element alone.
+    pub depth: u32,
+    /// How many elements the read may keep, so a huge app cannot hang it.
+    pub max_nodes: usize,
+}
+
+/// One read of a window's accessibility tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AccessibilityTree {
+    /// The window element, with the elements it contains below it.
+    pub root: AccessibilityNode,
+    /// How many elements this read returned.
+    pub nodes: usize,
+    /// Whether a depth or element limit stopped the read, so this tree is a
+    /// part of the app's tree and not all of it.
+    pub truncated: bool,
 }
 
 /// An OS capability `gentle-view doctor` reports on.
@@ -463,8 +511,13 @@ pub trait Backend {
     /// is the middle of the client area when the request names none.
     fn scroll(&self, request: &ScrollRequest) -> Result<Point>;
 
-    /// Read the accessibility tree of a window.
-    fn accessibility_tree(&self, window: WindowHandle) -> Result<AccessibilityNode>;
+    /// Read the accessibility tree of a window, down to `request.depth` levels
+    /// and at most `request.max_nodes` elements.
+    fn accessibility_tree(&self, request: &TreeRequest) -> Result<AccessibilityTree>;
+
+    /// Press the element at `path` — its index path in the tree the last read
+    /// returned — through the element's Invoke pattern, without the mouse.
+    fn invoke_element(&self, window: WindowHandle, path: &[usize]) -> Result<()>;
 }
 
 /// The backend for the OS this binary runs on.

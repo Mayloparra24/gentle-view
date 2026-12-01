@@ -4,9 +4,10 @@
 //!
 //! This crate is early: [`backend`] defines the OS layer, [`dpi`] makes the
 //! process report physical pixels, [`encode`] writes a capture as a PNG,
-//! [`keys`] parses the chords the `key` command presses, [`doctor`] reports
-//! what works on the current platform and [`mcp`] serves the same capabilities
-//! as tools an AI agent calls.
+//! [`keys`] parses the chords the `key` command presses, [`select`] reads the
+//! element selectors [`backend`] resolves, [`doctor`] reports what works on the
+//! current platform and [`mcp`] serves the same capabilities as tools an AI
+//! agent calls.
 
 pub mod backend;
 pub mod doctor;
@@ -15,3 +16,4 @@ pub mod encode;
 pub mod keys;
 pub mod mcp;
 pub mod parse;
+pub mod select;

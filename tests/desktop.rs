@@ -1255,6 +1255,448 @@ fn desktop_no_focus_input_reaches_the_window_and_keeps_the_other_foreground() {
     );
 }
 
+/// The node of a `tree --json` answer whose role and name are the given ones.
+fn tree_node<'a>(node: &'a Value, role: &str, name: &str) -> Option<&'a Value> {
+    if node["role"].as_str() == Some(role) && node["name"].as_str() == Some(name) {
+        return Some(node);
+    }
+    node["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|child| tree_node(child, role, name))
+}
+
+/// Launch the test window with the controls `tree` and a selector need, and
+/// resize it to a known client area.
+fn launch_controls(title: &str, extra: &[&str]) -> (LaunchedApp, Value, String) {
+    let mut arguments = vec!["--controls"];
+    arguments.extend_from_slice(extra);
+    let (app, launched) = launch_window(title, &arguments);
+    let id = window_id(&launched);
+    let resized = run(&["resize", &id, "640x480"]);
+    assert!(
+        resized.status.success(),
+        "resize exited with {}, stderr: {}",
+        resized.status,
+        resized.stderr
+    );
+    (app, launched, id)
+}
+
+#[test]
+fn desktop_tree_lists_the_controls_with_their_role_name_and_client_bounds() {
+    let _desktop = desktop_guard();
+    let (_app, _launched, id) = launch_controls("gentle-view controls tree test", &[]);
+
+    let printed = run(&["tree", &id, "--json"]);
+    assert!(
+        printed.status.success(),
+        "tree --json exited with {}, stderr: {}",
+        printed.status,
+        printed.stderr
+    );
+    let text = printed.stdout;
+    let tree: Value = serde_json::from_str(text.trim())
+        .unwrap_or_else(|error| panic!("tree --json printed invalid JSON: {error}\n{text}"));
+
+    assert_eq!(tree["window_id"], id.parse::<i64>().unwrap(), "{text}");
+    assert_eq!(
+        tree["truncated"], false,
+        "a small window has a complete tree, got:\n{text}"
+    );
+    assert!(
+        tree["nodes"].as_u64().unwrap_or(0) >= 5,
+        "the tree holds the window element and its four controls, got:\n{text}"
+    );
+    assert_eq!(
+        tree["root"]["role"], "Window",
+        "the root of the tree is the window element, got:\n{text}"
+    );
+
+    let save = tree_node(&tree["root"], "Button", "Save")
+        .unwrap_or_else(|| panic!("tree must list the Save button, got:\n{text}"));
+    assert_eq!(save["enabled"], true, "the button is enabled:\n{text}");
+    assert_eq!(save["focused"], false, "nothing has the focus:\n{text}");
+    assert_eq!(save["offscreen"], false, "the button is on screen:\n{text}");
+    assert!(
+        save["automation_id"].is_string() && save["class_name"].is_string(),
+        "every element reports its automation id and class name, got:\n{text}"
+    );
+    assert!(
+        save["class_name"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty()),
+        "a Win32 button reports its window class, got:\n{text}"
+    );
+    assert!(
+        tree_node(&tree["root"], "CheckBox", "Enable").is_some(),
+        "the checkbox is exposed as a checkbox, got:\n{text}"
+    );
+    assert!(
+        tree_node(&tree["root"], "Edit", "").is_some(),
+        "the text field is exposed as an edit, got:\n{text}"
+    );
+
+    // Bounds are client-area physical pixels: the same numbers a screenshot of
+    // the client area has, so a selector and a click agree.
+    let bounds = &save["bounds"];
+    let (x, y, width, height) = (
+        bounds["x"].as_i64().expect("a numeric x"),
+        bounds["y"].as_i64().expect("a numeric y"),
+        bounds["width"].as_u64().expect("a numeric width"),
+        bounds["height"].as_u64().expect("a numeric height"),
+    );
+    assert!(
+        width > 0 && height > 0,
+        "the button has a size, got:\n{text}"
+    );
+    assert!(
+        x >= 0 && y >= 0 && x + width as i64 <= 640 && y + height as i64 <= 480,
+        "the bounds of the button must be inside the 640x480 client area, got x={x} y={y} \
+         width={width} height={height}"
+    );
+
+    let shot = ScratchPng::new();
+    let captured = screenshot_to(&id, &shot, &[]);
+    assert!(
+        captured.status.success(),
+        "screenshot exited with {}, stderr: {}",
+        captured.status,
+        captured.stderr
+    );
+    let image = decode_png(&shot.path);
+    assert!(
+        x + width as i64 <= image.width as i64 && y + height as i64 <= image.height as i64,
+        "the reported bounds must fit in the {}x{} screenshot, got x={x} y={y} width={width} \
+         height={height}",
+        image.width,
+        image.height
+    );
+
+    // The plain text form is an indented outline.
+    let outline = run(&["tree", &id]);
+    assert!(
+        outline.status.success(),
+        "tree exited with {}, stderr: {}",
+        outline.status,
+        outline.stderr
+    );
+    let outline = outline.stdout;
+    let line = outline
+        .lines()
+        .find(|line| line.contains("Button \"Save\""))
+        .unwrap_or_else(|| panic!("the outline must hold the Save button, got:\n{outline}"));
+    assert!(
+        line.starts_with("  "),
+        "a control of the window is indented under it, got:\n{outline}"
+    );
+    assert!(
+        line.contains(&format!(
+            "bounds: x={x} y={y} width={width} height={height}"
+        )),
+        "the outline prints the same bounds as the JSON, got:\n{outline}"
+    );
+    assert!(
+        !outline.contains("truncated"),
+        "a complete tree is not reported as truncated, got:\n{outline}"
+    );
+}
+
+#[test]
+fn desktop_tree_reports_truncation_instead_of_dropping_elements_silently() {
+    let _desktop = desktop_guard();
+    let (_app, _launched, id) = launch_controls("gentle-view controls depth test", &[]);
+
+    let shallow = run(&["tree", &id, "--depth", "0"]);
+    assert!(
+        shallow.status.success(),
+        "tree --depth 0 exited with {}, stderr: {}",
+        shallow.status,
+        shallow.stderr
+    );
+    let outline = shallow.stdout;
+    assert!(
+        outline.contains("truncated: true") && outline.contains("--depth"),
+        "a read that stopped at the depth limit is reported as truncated, got:\n{outline}"
+    );
+    assert!(
+        !outline.contains("Button \"Save\""),
+        "depth 0 reads the window element alone, got:\n{outline}"
+    );
+
+    let capped = run(&["tree", &id, "--max-nodes", "2", "--json"]);
+    assert!(
+        capped.status.success(),
+        "tree --max-nodes exited with {}, stderr: {}",
+        capped.status,
+        capped.stderr
+    );
+    let text = capped.stdout;
+    let tree: Value = serde_json::from_str(text.trim())
+        .unwrap_or_else(|error| panic!("tree --max-nodes printed invalid JSON: {error}\n{text}"));
+    assert_eq!(tree["nodes"], 2, "two elements were read, got:\n{text}");
+    assert_eq!(
+        tree["truncated"], true,
+        "a read that hit the element cap is reported as truncated, got:\n{text}"
+    );
+}
+
+#[test]
+fn desktop_find_prints_the_matching_element_and_reports_none_or_several() {
+    let _desktop = desktop_guard();
+    let (_app, _launched, id) = launch_controls("gentle-view controls find test", &[]);
+
+    let found = run(&["find", &id, "Button[name=\"Save\"]"]);
+    assert!(
+        found.status.success(),
+        "find exited with {}, stderr: {}",
+        found.status,
+        found.stderr
+    );
+    assert!(
+        found.stdout.contains("Button \"Save\"") && found.stdout.contains("bounds: x="),
+        "find must print the match with its bounds, got:\n{}",
+        found.stdout
+    );
+
+    let printed = run(&["find", &id, "Button[name=\"Save\"]", "--json"]);
+    assert!(
+        printed.status.success(),
+        "find --json exited with {}, stderr: {}",
+        printed.status,
+        printed.stderr
+    );
+    let text = printed.stdout;
+    let matches: Value = serde_json::from_str(text.trim())
+        .unwrap_or_else(|error| panic!("find --json printed invalid JSON: {error}\n{text}"));
+    let matches = matches
+        .as_array()
+        .unwrap_or_else(|| panic!("find --json must print an array, got:\n{text}"));
+    assert_eq!(matches.len(), 1, "one button is called Save, got:\n{text}");
+    assert_eq!(matches[0]["role"], "Button", "{text}");
+    assert_eq!(matches[0]["name"], "Save", "{text}");
+    assert!(
+        matches[0]["bounds"]["width"]
+            .as_u64()
+            .is_some_and(|w| w > 0),
+        "the match carries the bounds of the element, got:\n{text}"
+    );
+
+    let several = run(&["find", &id, "Button"]);
+    assert!(
+        several.status.success(),
+        "find of a role with two matches exited with {}, stderr: {}",
+        several.status,
+        several.stderr
+    );
+    assert!(
+        several.stdout.contains("Button \"Save\"") && several.stdout.contains("Button \"Cancel\""),
+        "find prints every match, got:\n{}",
+        several.stdout
+    );
+
+    let none = run(&["find", &id, "[name=\"no control is called this\"]"]);
+    assert!(
+        !none.status.success(),
+        "find without a match must fail, but it printed:\n{}",
+        none.stdout
+    );
+    assert!(
+        none.stderr
+            .contains(&format!("no element of window {id} matches"))
+            && none.stderr.contains("the tree holds")
+            && none.stderr.contains("Button \"Save\""),
+        "find must say what the tree does hold, got stderr:\n{}",
+        none.stderr
+    );
+}
+
+#[test]
+fn desktop_click_selector_clicks_the_middle_of_the_matched_element() {
+    let _desktop = desktop_guard();
+    let log = ScratchLog::new();
+    let (_app, _launched, id) =
+        launch_controls("gentle-view click selector test", &["--log", log.as_arg()]);
+
+    let printed = run(&["find", &id, "Button[name=\"Save\"]", "--json"]);
+    assert!(
+        printed.status.success(),
+        "find --json exited with {}, stderr: {}",
+        printed.status,
+        printed.stderr
+    );
+    let text = printed.stdout;
+    let matches: Value = serde_json::from_str(text.trim())
+        .unwrap_or_else(|error| panic!("find --json printed invalid JSON: {error}\n{text}"));
+    let bounds = &matches[0]["bounds"];
+    let center = (
+        bounds["x"].as_i64().expect("a numeric x") + bounds["width"].as_i64().expect("a width") / 2,
+        bounds["y"].as_i64().expect("a numeric y")
+            + bounds["height"].as_i64().expect("a height") / 2,
+    );
+
+    let clicked = run(&["click", &id, "--selector", "Button[name=\"Save\"]"]);
+    assert!(
+        clicked.status.success(),
+        "click --selector exited with {}, stderr: {}",
+        clicked.status,
+        clicked.stderr
+    );
+    assert!(
+        clicked
+            .stdout
+            .contains(&format!("x: {}\ny: {}", center.0, center.1)),
+        "click --selector must report the middle of the element ({}, {}), got:\n{}",
+        center.0,
+        center.1,
+        clicked.stdout
+    );
+
+    log.wait_for("the button press", |log| {
+        log.lines().iter().any(|line| line == "command save")
+    });
+    assert!(
+        !log.lines().iter().any(|line| line == "command cancel"),
+        "only the matched element is clicked, got:\n{}",
+        log.lines().join("\n")
+    );
+}
+
+#[test]
+fn desktop_click_selector_needs_nth_when_several_elements_match() {
+    let _desktop = desktop_guard();
+    let log = ScratchLog::new();
+    let (_app, _launched, id) =
+        launch_controls("gentle-view click ambiguous test", &["--log", log.as_arg()]);
+
+    let ambiguous = run(&["click", &id, "--selector", "Button"]);
+    assert!(
+        !ambiguous.status.success(),
+        "a selector with several matches must not click anything, but it printed:\n{}",
+        ambiguous.stdout
+    );
+    // The tree also holds the title-bar buttons of the window, so `Button`
+    // matches those too; what this test needs is that every match is listed and
+    // that the command refuses to guess.
+    assert!(
+        ambiguous.stderr.contains("elements of window")
+            && ambiguous.stderr.contains("Button \"Save\"")
+            && ambiguous.stderr.contains("Button \"Cancel\"")
+            && ambiguous.stderr.contains("--nth"),
+        "click must list what matched and how to pick one, got stderr:\n{}",
+        ambiguous.stderr
+    );
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        log.input_lines().is_empty(),
+        "an ambiguous selector must send nothing, but the window received:\n{}",
+        log.input_lines().join("\n")
+    );
+
+    let chosen = run(&["click", &id, "--selector", "Button", "--nth", "1"]);
+    assert!(
+        chosen.status.success(),
+        "click --nth 1 exited with {}, stderr: {}",
+        chosen.status,
+        chosen.stderr
+    );
+    log.wait_for("the second button press", |log| {
+        log.lines().iter().any(|line| line == "command cancel")
+    });
+}
+
+#[test]
+fn desktop_invoke_presses_the_button_without_the_mouse() {
+    let _desktop = desktop_guard();
+    let log = ScratchLog::new();
+    let (_app, _launched, id) =
+        launch_controls("gentle-view invoke test", &["--log", log.as_arg()]);
+
+    let invoked = run(&["invoke", &id, "Button[name=\"Save\"]"]);
+    assert!(
+        invoked.status.success(),
+        "invoke exited with {}, stderr: {}",
+        invoked.status,
+        invoked.stderr
+    );
+    assert!(
+        invoked.stdout.contains("invoked: Button \"Save\""),
+        "invoke must report the element it pressed, got:\n{}",
+        invoked.stdout
+    );
+    log.wait_for("the invoked button", |log| {
+        log.lines().iter().any(|line| line == "command save")
+    });
+    assert!(
+        !log.lines()
+            .iter()
+            .any(|line| line.starts_with("mouse down")),
+        "invoke uses the Invoke pattern, not the mouse button, but the window received:\n{}",
+        log.lines().join("\n")
+    );
+}
+
+#[test]
+fn desktop_mcp_get_tree_find_elements_and_click_element() {
+    let _desktop = desktop_guard();
+    let log = ScratchLog::new();
+    let mut client = McpClient::start();
+    let (_app, id) = mcp_launch(
+        &mut client,
+        "gentle-view mcp tree test",
+        &["--controls", "--log", log.as_arg()],
+    );
+    let resized = client.call_tool("resize", json!({"window_id": id, "size": "640x480"}));
+    assert_tool_ok(&resized, "resize");
+
+    let tree = client.call_tool("get_tree", json!({"window_id": id}));
+    assert_tool_ok(&tree, "get_tree");
+    let tree = tool_json(&tree);
+    assert_eq!(
+        tree["truncated"], false,
+        "get_tree reports whether the read was complete, got:\n{tree}"
+    );
+    assert!(
+        tree_node(&tree["root"], "Button", "Save").is_some(),
+        "get_tree must return the accessibility tree, got:\n{tree}"
+    );
+
+    let found = client.call_tool(
+        "find_elements",
+        json!({"window_id": id, "selector": "[name=\"Save\"]"}),
+    );
+    assert_tool_ok(&found, "find_elements");
+    let found = tool_json(&found);
+    let found = found
+        .as_array()
+        .unwrap_or_else(|| panic!("find_elements answers with an array, got:\n{found}"));
+    assert_eq!(
+        found.len(),
+        1,
+        "one element is called Save, got:\n{found:?}"
+    );
+    assert_eq!(found[0]["name"], "Save", "{found:?}");
+
+    let clicked = client.call_tool(
+        "click_element",
+        json!({"window_id": id, "selector": "[name=\"Save\"]"}),
+    );
+    assert_tool_ok(&clicked, "click_element");
+    log.wait_for("the button press", |log| {
+        log.lines().iter().any(|line| line == "command save")
+    });
+
+    let invoked = client.call_tool(
+        "invoke_element",
+        json!({"window_id": id, "selector": "[name=\"Cancel\"]"}),
+    );
+    assert_tool_ok(&invoked, "invoke_element");
+    log.wait_for("the invoked button", |log| {
+        log.lines().iter().any(|line| line == "command cancel")
+    });
+}
+
 /// Fail unless a tool call answered successfully.
 fn assert_tool_ok(result: &Value, what: &str) {
     assert_eq!(

@@ -1,6 +1,6 @@
-//! Windows backend: window enumeration, launching, focus, resizing, capture and
-//! input today. UI Automation (T5) lands here later and still returns
-//! [`Error::NotImplemented`], never a panic.
+//! Windows backend: window enumeration, launching, focus, resizing, capture,
+//! input and the UI Automation accessibility tree. Every call returns an
+//! [`Error`] for anything it cannot do, never a panic.
 //!
 //! Every number here is a physical pixel: `gentle-view` marks its process
 //! per-monitor DPI aware (v2) at start (see [`crate::dpi`]), so a window on a
@@ -53,12 +53,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, Interface, PWSTR};
 
+use super::windows_accessibility;
 use super::windows_input;
 use super::{
-    AccessibilityNode, Backend, Capability, CapabilityStatus, Capture, CaptureArea, CaptureRequest,
+    AccessibilityTree, Backend, Capability, CapabilityStatus, Capture, CaptureArea, CaptureRequest,
     ClickRequest, DragRequest, Error, Image, InputDelivery, KeyChord, LaunchRequest,
-    LaunchedWindow, Point, Rect, Result, ScrollRequest, Size, WindowGeometry, WindowHandle,
-    WindowInfo,
+    LaunchedWindow, Point, Rect, Result, ScrollRequest, Size, TreeRequest, WindowGeometry,
+    WindowHandle, WindowInfo,
 };
 
 /// How long to wait between two looks for a window while `launch` waits.
@@ -104,8 +105,8 @@ impl Backend for WindowsBackend {
             | Capability::Launch
             | Capability::WindowControl
             | Capability::Capture
-            | Capability::Input => CapabilityStatus::Implemented,
-            Capability::Accessibility => CapabilityStatus::NotImplementedYet,
+            | Capability::Input
+            | Capability::Accessibility => CapabilityStatus::Implemented,
         }
     }
 
@@ -323,13 +324,13 @@ impl Backend for WindowsBackend {
         windows_input::scroll(self, request)
     }
 
-    fn accessibility_tree(&self, _window: WindowHandle) -> Result<AccessibilityNode> {
-        not_implemented("reading the accessibility tree")
+    fn accessibility_tree(&self, request: &TreeRequest) -> Result<AccessibilityTree> {
+        windows_accessibility::tree(request)
     }
-}
 
-fn not_implemented<T>(operation: &'static str) -> Result<T> {
-    Err(Error::NotImplemented(operation))
+    fn invoke_element(&self, window: WindowHandle, path: &[usize]) -> Result<()> {
+        windows_accessibility::invoke(window, path)
+    }
 }
 
 /// The error every command reports for a window id that no longer exists.
@@ -847,41 +848,55 @@ mod tests {
         let backend = WindowsBackend::new();
 
         assert_eq!(backend.name(), "windows");
-        for capability in [
-            Capability::WindowListing,
-            Capability::Launch,
-            Capability::WindowControl,
-            Capability::Capture,
-            Capability::Input,
-        ] {
+        for capability in Capability::ALL {
             assert_eq!(
                 backend.capability_status(capability),
                 CapabilityStatus::Implemented,
                 "{capability:?} must be reported as implemented"
             );
         }
-        assert_eq!(
-            backend.capability_status(Capability::Accessibility),
-            CapabilityStatus::NotImplementedYet,
-            "accessibility has no Windows implementation yet"
-        );
     }
 
     #[test]
-    fn the_accessibility_tree_reports_not_implemented_instead_of_panicking() {
+    fn accessibility_of_a_window_that_does_not_exist_fails_before_reading_anything() {
+        let backend = WindowsBackend::new();
+        let missing = Error::Failed(
+            "window 1 does not exist (find the ids with `gentle-view windows`)".to_string(),
+        );
+
+        let tree = backend
+            .accessibility_tree(&TreeRequest {
+                window: WindowHandle(1),
+                depth: 8,
+                max_nodes: 2000,
+            })
+            .expect_err("window 1 does not exist on a test desktop");
+        assert_eq!(tree, missing);
+
+        let invoked = backend
+            .invoke_element(WindowHandle(1), &[0])
+            .expect_err("window 1 does not exist on a test desktop");
+        assert_eq!(invoked, missing);
+    }
+
+    #[test]
+    fn a_tree_that_may_hold_nothing_is_rejected() {
         let backend = WindowsBackend::new();
 
         let error = backend
-            .accessibility_tree(WindowHandle(1))
-            .expect_err("a stub must fail instead of pretending it worked");
+            .accessibility_tree(&TreeRequest {
+                window: WindowHandle(2),
+                depth: 8,
+                max_nodes: 0,
+            })
+            .expect_err("a tree needs at least the window element");
 
-        assert!(
-            matches!(error, Error::NotImplemented(_)),
-            "a stub must report NotImplemented, got: {error}"
-        );
-        assert!(
-            error.to_string().ends_with("is not implemented yet"),
-            "the error must say it is not implemented, got: {error}"
+        assert_eq!(
+            error,
+            Error::Failed(
+                "max nodes must be one or more: the tree always holds the window element"
+                    .to_string()
+            )
         );
     }
 

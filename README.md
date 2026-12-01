@@ -25,12 +25,18 @@ today; everything else is on the [roadmap](#roadmap).
 | `gentle-view type` | Type Unicode text into a window, independent of the keyboard layout |
 | `gentle-view key` | Press a key, a shortcut (`ctrl+shift+p`) or a sequence of shortcuts |
 | `gentle-view click` / `hover` / `drag` | Click, move and drag at a client-area pixel, with any mouse button |
+| `gentle-view tree` | Read the UI Automation accessibility tree of a window, as an indented outline or nested JSON |
+| `gentle-view find` | Print every element a selector matches, with its bounds |
+| `gentle-view click --selector` / `invoke` | Click the middle of a matched element, or press it through its Invoke pattern |
 | `gentle-view scroll` | Scroll with the mouse wheel, at the middle of the window or at a pixel |
 | `gentle-view mcp` | Serve the same capabilities as tools over the Model Context Protocol, so an agent drives a window and gets screenshots as images |
 
-The accessibility tree is defined in the code but not implemented yet: `doctor`
-reports it as `not implemented yet` and the backend call returns an error
-instead of pretending to work.
+`doctor` reports every capability as implemented. What a window's accessibility
+tree actually holds depends on how much the app annotates: a GPUI app built with
+AccessKit exposes its widgets, while a build without it may expose a single
+pane. The tool reads what the app exposes and never asks it to cooperate, so the
+[notes below](#read-the-accessibility-tree-and-act-on-an-element) are worth
+reading before a selector is written.
 
 ## Requirements
 
@@ -135,9 +141,8 @@ on this machine. Follow these steps in order and do not skip any.
    - Run: `gentle-view doctor --json`
      Expected: one JSON object with the keys `os`, `arch`, `backend` and
      `capabilities`. On Windows, `os` is "windows" and `backend` is "windows".
-     `window_listing`, `launch`, `window_control`, `capture` and `input` report
-     "implemented". `accessibility` reports "not_implemented_yet"; that is
-     expected for this early version and is not an install failure.
+     `window_listing`, `launch`, `window_control`, `capture`, `input` and
+     `accessibility` all report "implemented".
 
 6. If step 4 failed because the linker is missing (`link.exe not found` or any
    other linker error), install the Visual Studio C++ build tools, open a NEW
@@ -211,6 +216,10 @@ The tools are the commands, with the same arguments and the same window ids:
 | `hover` | Move the mouse to a client point |
 | `drag` | Press, move and release between two client points |
 | `scroll` | Scroll with the wheel, at a point or at the middle of the window |
+| `get_tree` | Read the accessibility tree: roles, names, automation ids, class names, enabled/focused/offscreen, values and client-area bounds |
+| `find_elements` | Every element a selector matches, with its bounds |
+| `click_element` | Click the middle of the element a selector matches (`nth` when several match) |
+| `invoke_element` | Press the element a selector matches through its Invoke pattern, without the mouse |
 
 Every coordinate and size is the same physical pixel of a screenshot of the
 window's client area, exactly as in the command line. The input tools also take
@@ -225,7 +234,9 @@ A review of one change, as the agent calls it:
    launch         {"program": "C:\\path\\to\\app.exe"}
 2. resize         {"window_id": 131072, "size": "1280x720"}
 3. screenshot     {"window_id": 131072}              → the image, 1280x720
-4. click          {"window_id": 131072, "x": 420, "y": 180}
+   get_tree       {"window_id": 131072}              → the elements and their bounds
+4. click_element  {"window_id": 131072, "selector": "button[name=\"Save\"]"}
+   click          {"window_id": 131072, "x": 420, "y": 180}
    type_text      {"window_id": 131072, "text": "hola ñandú"}
 5. screenshot     {"window_id": 131072, "save_path": "after.png"}
 ```
@@ -264,7 +275,7 @@ capabilities:
   focus/resize: implemented
   capture: implemented
   input: implemented
-  accessibility: not implemented yet
+  accessibility: implemented
 ```
 
 Exit codes: `0` on success, non-zero with a message on stderr on error.
@@ -481,6 +492,102 @@ where they are. Whether an app reacts depends on how it reads its input —
 keyboard state read with `GetKeyState` does not move, for example — and it is not
 validated on GPUI yet. Prefer the default delivery whenever the focus may move.
 
+### Read the accessibility tree and act on an element
+
+```bash
+# The tree of a window as an indented outline: one line per element
+gentle-view tree 131072
+
+# The same tree as nested JSON, and limited so a huge app cannot flood the answer
+gentle-view tree 131072 --json
+gentle-view tree 131072 --depth 3 --max-nodes 500
+
+# Every element a selector matches, with its bounds
+gentle-view find 131072 'button[name="Save"]'
+
+# Click the middle of the matched element, or press it through UI Automation
+gentle-view click 131072 --selector 'button[name="Save"]'
+gentle-view invoke 131072 'button[name="Save"]'
+```
+
+`tree` reads the window with **UI Automation**, the same tree a screen reader
+sees. Each line is one element, with the role (control type), the name, the
+automation id, the class name, whether it is enabled, focused or offscreen, its
+value when the element has a Value pattern, and its bounds:
+
+```text
+Window "gentle-view controls manual" class=gentle_view_test_window enabled focused bounds: x=-9 y=-38 width=658 height=527
+  Button "Save" automation_id=1001 class=Button enabled bounds: x=8 y=8 width=88 height=26
+  Button "Cancel" automation_id=1002 class=Button enabled bounds: x=104 y=8 width=88 height=26
+  Edit automation_id=1003 class=Edit enabled value="" bounds: x=8 y=44 width=184 height=24
+  CheckBox "Enable" automation_id=1004 class=Button enabled bounds: x=8 y=76 width=120 height=24
+  TitleBar enabled value="gentle-view controls manual" bounds: x=20 y=-35 width=620 height=35
+    MenuBar "Sistema" automation_id=MenuBar enabled bounds: x=0 y=-29 width=28 height=28
+      MenuItem "Sistema" enabled bounds: x=0 y=-29 width=28 height=28
+    Button "Minimizar" enabled bounds: x=462 y=-37 width=60 height=37
+    Button "Maximizar" enabled bounds: x=522 y=-37 width=59 height=37
+    Button "Cerrar" enabled bounds: x=581 y=-37 width=60 height=37
+```
+
+The title bar is part of the tree too, which is why its bounds are negative: they
+are above the client area, and a click there is rejected as outside it.
+
+`--json` prints the same tree nested in `children`, next to `nodes` and
+`truncated`. **A read that a limit cut off is reported, never silent**: the text
+output ends with `truncated: true (...)` and the JSON says `"truncated": true`,
+so a missing element is never mistaken for an element the app does not expose.
+`--depth` (8 by default) bounds how deep the read goes and `--max-nodes` (2000
+by default) how many elements it keeps; `find`, `click --selector` and `invoke`
+take the same two limits for the search they do.
+
+The bounds are **client-area physical pixels**: the same pixels a `screenshot`
+of that window shows and the coordinates `click` takes, so a node can be clicked
+by its own rectangle even without a selector.
+
+#### Selector grammar
+
+| Selector | Matches |
+|---|---|
+| `button` | every element whose role is `button` |
+| `button[name="Save"]` | every button named `Save` |
+| `[name="Save"]` | any element named `Save` |
+| `[automation_id="1001"]` | any element with that automation id |
+| `window >> button` | every button inside a window element |
+| `window >> pane >> edit` | every edit inside a pane inside a window element |
+
+A role is the control type name of the tree, matched **ignoring case** (`button`
+and `Button` are the same thing). `name` and `automation_id` are matched
+**exactly**, so `[name="save"]` does not match `Save`. A step can carry both
+(`button[name="Save"][automation_id="1001"]`), and `>>` matches only elements
+*inside* the step before it. Only `name` and `automation_id` exist; any other
+attribute is rejected with a message that says so.
+
+`find` prints one line per match and exits non-zero when nothing matches,
+listing what the tree does hold. `click --selector` and `invoke` need exactly one
+match: with several they exit non-zero, list every candidate with its index and
+ask for `--nth <index>`. Without `--selector`, `click` keeps taking a client
+point exactly as before.
+
+`click --selector` sends a **real mouse click at the middle of the element**,
+through the same path as `click x y`: the window is brought to the foreground,
+proven to be there, and the point is proven not to be covered by another window.
+`invoke` instead presses the element through its UI Automation **Invoke
+pattern**, which needs no mouse, no cursor and no foreground window; an element
+that has no Invoke pattern is an error that says to click it instead.
+
+What a tree holds depends on how much the target app annotates, which this tool
+cannot change:
+
+- A **GPUI app built with AccessKit** (zed#56065 added it) exposes its widgets as
+  real elements: roles, names and bounds a selector can drive.
+- A GPUI build **without** AccessKit exposes only what its windowing layer
+  annotates, which may be a single pane: `tree` then prints one line and no
+  selector matches anything. This is measured on real GPUI apps later in the
+  roadmap, not assumed here.
+- A Win32 or WinUI app exposes its controls and even the title-bar buttons of its
+  window, so a bare `button` matches those too: write a `name` when the role
+  alone matches more than you meant.
+
 ## Tests
 
 ```bash
@@ -506,15 +613,15 @@ group: `cargo test --test cli`, or `cargo test -- --skip desktop_`.
 
 Windows, in order:
 
-1. `tree`: read the UI Automation accessibility tree, and click elements by
-   selector instead of by pixel.
-2. Validate on a GPUI app what only a bare Win32 window has shown so far: input,
-   capture and the experimental `--no-focus` delivery.
+1. Validate on a real GPUI app what only a bare Win32 window has shown so far:
+   input, capture, the experimental `--no-focus` delivery, and how much of the UI
+   its accessibility tree exposes. A GPUI build with AccessKit should expose its
+   widgets; a build without it exposes what its windowing layer annotates.
 
 After that:
 
-3. Scenarios and a base-vs-head visual diff for PR review.
-4. Linux (X11) and then macOS, behind the same `Backend` trait.
+2. Scenarios and a base-vs-head visual diff for PR review.
+3. Linux (X11) and then macOS, behind the same `Backend` trait.
 
 ## License
 

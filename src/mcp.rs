@@ -18,12 +18,13 @@ use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
 use crate::backend::{
-    self, Backend, CaptureArea, CaptureRequest, ClickRequest, DragRequest, InputDelivery,
-    LaunchRequest, MouseButton, Point, ScrollRequest, WindowHandle,
+    self, AccessibilityTree, Backend, CaptureArea, CaptureRequest, ClickRequest, DragRequest,
+    InputDelivery, LaunchRequest, MouseButton, Point, ScrollRequest, TreeRequest, WindowHandle,
 };
 use crate::encode;
 use crate::keys::{parse_chords, press_chords};
 use crate::parse::{parse_size, parse_window_id};
+use crate::select;
 
 /// Seconds `launch` waits for a window when the tool call names no timeout,
 /// the same default the command line has.
@@ -205,6 +206,95 @@ struct PointArgs {
     x: i32,
     /// Client y, in physical pixels of a screenshot of that window.
     y: i32,
+}
+
+/// How much of a window's accessibility tree a tool reads.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct TreeLimits {
+    /// Levels of elements to read below the window element; 8 by default, and
+    /// 0 reads the window element alone.
+    #[serde(default)]
+    depth: Option<u32>,
+    /// Stop after this many elements and report the tree as truncated; 2000 by
+    /// default.
+    #[serde(default)]
+    max_nodes: Option<usize>,
+}
+
+impl TreeLimits {
+    fn depth(&self) -> u32 {
+        self.depth.unwrap_or(select::DEFAULT_DEPTH)
+    }
+
+    fn max_nodes(&self) -> usize {
+        self.max_nodes.unwrap_or(select::DEFAULT_MAX_NODES)
+    }
+}
+
+/// Arguments of `get_tree`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct GetTreeArgs {
+    /// Window id, the decimal number `list_windows` reports as `id`.
+    window_id: i64,
+    #[serde(flatten)]
+    limits: TreeLimits,
+}
+
+/// Arguments of `find_elements`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct FindElementsArgs {
+    /// Window id, the decimal number `list_windows` reports as `id`.
+    window_id: i64,
+    /// Selector of the elements to find: `button`, `button[name="Save"]`,
+    /// `[name="Save"]`, `[automation_id="save"]` or `window >> button`.
+    selector: String,
+    #[serde(flatten)]
+    limits: TreeLimits,
+}
+
+/// Arguments of `click_element`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ClickElementArgs {
+    /// Window id, the decimal number `list_windows` reports as `id`.
+    window_id: i64,
+    /// Selector of the element to click, for example `button[name="Save"]`.
+    selector: String,
+    /// Which match to click when the selector matches several elements.
+    #[serde(default)]
+    nth: Option<usize>,
+    /// Button to press: `left` (the default), `right` or `middle`.
+    #[serde(default)]
+    button: Option<String>,
+    /// How many press/release pairs, so 2 is a double click; 1 by default.
+    #[serde(default)]
+    count: Option<u32>,
+    /// Post the input to the window instead of taking the focus (experimental).
+    #[serde(default)]
+    no_focus: bool,
+    #[serde(flatten)]
+    limits: TreeLimits,
+}
+
+/// Arguments of `invoke_element`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct InvokeElementArgs {
+    /// Window id, the decimal number `list_windows` reports as `id`.
+    window_id: i64,
+    /// Selector of the element to press, for example `button[name="Save"]`.
+    selector: String,
+    /// Which match to press when the selector matches several elements.
+    #[serde(default)]
+    nth: Option<usize>,
+    #[serde(flatten)]
+    limits: TreeLimits,
+}
+
+/// The answer of `get_tree`, which is the tree plus the window it belongs to.
+#[derive(Debug, serde::Serialize)]
+struct TreeAnswer<'a> {
+    window_id: i64,
+    #[serde(flatten)]
+    tree: &'a AccessibilityTree,
 }
 
 impl From<PointArgs> for Point {
@@ -474,6 +564,133 @@ impl GentleViewServer {
             args.delta_y, scrolled.x, scrolled.y, window.0
         ))
     }
+    #[tool(
+        description = "Read the accessibility tree of a window: the role (control type) and name \
+                       of every element, its automation id and class name, whether it is enabled, \
+                       focused or offscreen, its value when the element reports one, and its \
+                       bounds in client-area physical pixels — the same pixels a `screenshot` \
+                       shows. A read a depth or element limit stopped is reported as truncated."
+    )]
+    fn get_tree(&self, Parameters(args): Parameters<GetTreeArgs>) -> Result<String, String> {
+        let window = handle(args.window_id)?;
+        let tree = self
+            .backend
+            .accessibility_tree(&TreeRequest {
+                window,
+                depth: args.limits.depth(),
+                max_nodes: args.limits.max_nodes(),
+            })
+            .map_err(|error| error.to_string())?;
+        as_json(&TreeAnswer {
+            window_id: window.0,
+            tree: &tree,
+        })
+    }
+
+    #[tool(
+        description = "Find the elements of a window that a selector matches, with their bounds \
+                       in client-area physical pixels. Selectors are `button`, \
+                       `button[name=\"Save\"]`, `[name=\"Save\"]`, \
+                       `[automation_id=\"save\"]` or `window >> button` for a descendant; the \
+                       role is matched ignoring case and the attributes exactly. No match is a \
+                       tool error that lists what the tree does hold."
+    )]
+    fn find_elements(
+        &self,
+        Parameters(args): Parameters<FindElementsArgs>,
+    ) -> Result<String, String> {
+        let window = handle(args.window_id)?;
+        let search = select::search(
+            self.backend.as_ref(),
+            window,
+            &args.selector,
+            args.limits.depth(),
+            args.limits.max_nodes(),
+        )?;
+        report_warnings(&search.warnings);
+        let matches: Vec<crate::backend::AccessibilityNode> = search
+            .matches
+            .into_iter()
+            .map(|element| element.node)
+            .collect();
+        as_json(&matches)
+    }
+
+    #[tool(
+        description = "Click the middle of the element a selector matches, through the same \
+                       focus and covering checks as `click`. Pass `nth` when the selector matches \
+                       several elements; without it, several matches are a tool error that lists \
+                       them."
+    )]
+    fn click_element(
+        &self,
+        Parameters(args): Parameters<ClickElementArgs>,
+    ) -> Result<String, String> {
+        let window = handle(args.window_id)?;
+        let button = mouse_button(args.button.as_deref())?;
+        let count = args.count.unwrap_or(1);
+        if count == 0 {
+            return Err("a click needs a count of 1 or more".to_string());
+        }
+        let resolution = select::resolve(
+            self.backend.as_ref(),
+            window,
+            &args.selector,
+            args.nth,
+            args.limits.depth(),
+            args.limits.max_nodes(),
+        )?;
+        report_warnings(&resolution.warnings);
+        let position = resolution.element.center();
+        let delivery = delivery(args.no_focus);
+        self.backend
+            .click(&ClickRequest {
+                window,
+                position,
+                button,
+                count,
+                delivery,
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(format!(
+            "clicked {} {} time(s) at ({}, {}) in window {} (delivery: {delivery}) on {} \"{}\"\n",
+            button_name(button),
+            count,
+            position.x,
+            position.y,
+            window.0,
+            resolution.element.node.role,
+            resolution.element.node.name
+        ))
+    }
+
+    #[tool(
+        description = "Press the element a selector matches through its UI Automation Invoke \
+                       pattern, without moving the mouse. An element without that pattern is a \
+                       tool error that says to click it instead."
+    )]
+    fn invoke_element(
+        &self,
+        Parameters(args): Parameters<InvokeElementArgs>,
+    ) -> Result<String, String> {
+        let window = handle(args.window_id)?;
+        let resolution = select::resolve(
+            self.backend.as_ref(),
+            window,
+            &args.selector,
+            args.nth,
+            args.limits.depth(),
+            args.limits.max_nodes(),
+        )?;
+        report_warnings(&resolution.warnings);
+        self.backend
+            .invoke_element(window, &resolution.element.path)
+            .map_err(|error| error.to_string())?;
+        Ok(format!(
+            "invoked {} \"{}\" of window {}\n",
+            resolution.element.node.role, resolution.element.node.name, window.0
+        ))
+    }
 }
 
 #[tool_handler(
@@ -508,6 +725,14 @@ async fn serve_until_closed() -> Result<(), String> {
         .await
         .map_err(|error| format!("the MCP server stopped: {error}"))?;
     Ok(())
+}
+
+/// Print what a search could not cover, which an MCP client sees on stderr like
+/// every other log line.
+fn report_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("gentle-view: warning: {warning}");
+    }
 }
 
 /// The window handle of a `window_id` argument, validated exactly like the

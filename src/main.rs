@@ -7,13 +7,15 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gentle_view::backend::{
-    self, CaptureArea, CaptureRequest, ClickRequest, DragRequest, InputDelivery, LaunchRequest,
-    MouseButton, Point, Rect, ScrollRequest, WindowGeometry, WindowInfo,
+    self, AccessibilityNode, AccessibilityTree, CaptureArea, CaptureRequest, ClickRequest,
+    DragRequest, InputDelivery, LaunchRequest, MouseButton, Point, Rect, ScrollRequest,
+    TreeRequest, WindowGeometry, WindowInfo,
 };
 use gentle_view::doctor::DoctorReport;
 use gentle_view::encode;
 use gentle_view::keys::{parse_chords, press_chords};
 use gentle_view::parse::{parse_size, parse_window_id};
+use gentle_view::select;
 use serde::Serialize;
 
 /// Drive and screenshot any unmodified GPUI desktop app from the outside.
@@ -104,16 +106,24 @@ enum Command {
         #[command(flatten)]
         delivery: DeliveryArgs,
     },
-    /// Click a point inside a window's client area.
+    /// Click a point inside a window's client area, or the element a selector
+    /// matches.
     Click {
         /// Window id, from `gentle-view windows`.
         id: String,
         /// Client x, in physical pixels of a screenshot of that window.
         #[arg(allow_negative_numbers = true)]
-        x: i32,
+        x: Option<i32>,
         /// Client y, in physical pixels of a screenshot of that window.
         #[arg(allow_negative_numbers = true)]
-        y: i32,
+        y: Option<i32>,
+        /// Click the middle of the element this selector matches instead of a
+        /// point, for example `button[name="Save"]`.
+        #[arg(long, value_name = "SELECTOR")]
+        selector: Option<String>,
+        /// Which match to click when the selector matches several elements.
+        #[arg(long, value_name = "N")]
+        nth: Option<usize>,
         /// Button to press.
         #[arg(long, value_enum, default_value = "left")]
         button: ButtonArg,
@@ -121,7 +131,39 @@ enum Command {
         #[arg(long, default_value_t = 1, value_name = "N")]
         count: u32,
         #[command(flatten)]
+        limits: TreeArgs,
+        #[command(flatten)]
         delivery: DeliveryArgs,
+    },
+    /// Read the accessibility tree of a window: one line per element, indented
+    /// by depth.
+    Tree {
+        /// Window id, from `gentle-view windows`.
+        id: String,
+        #[command(flatten)]
+        limits: TreeArgs,
+    },
+    /// Print every element of a window that a selector matches, with its bounds.
+    Find {
+        /// Window id, from `gentle-view windows`.
+        id: String,
+        /// Selector, for example `button`, `button[name="Save"]`, `[name="Save"]`,
+        /// `[automation_id="save"]`, or `window >> button` for a descendant.
+        selector: String,
+        #[command(flatten)]
+        limits: TreeArgs,
+    },
+    /// Press an element through its Invoke pattern, without the mouse.
+    Invoke {
+        /// Window id, from `gentle-view windows`.
+        id: String,
+        /// Selector of the element to press.
+        selector: String,
+        /// Which match to press when the selector matches several elements.
+        #[arg(long, value_name = "N")]
+        nth: Option<usize>,
+        #[command(flatten)]
+        limits: TreeArgs,
     },
     /// Move the mouse to a point inside a window's client area.
     Hover {
@@ -176,6 +218,18 @@ enum Command {
         #[command(flatten)]
         delivery: DeliveryArgs,
     },
+}
+
+/// How much of a window's accessibility tree a command reads.
+#[derive(Debug, clap::Args)]
+struct TreeArgs {
+    /// Levels of elements to read below the window element; 0 reads the window
+    /// element alone.
+    #[arg(long, default_value_t = select::DEFAULT_DEPTH, value_name = "N")]
+    depth: u32,
+    /// Stop after this many elements, and report the tree as truncated.
+    #[arg(long, default_value_t = select::DEFAULT_MAX_NODES, value_name = "N")]
+    max_nodes: usize,
 }
 
 /// How every input command delivers its input.
@@ -386,20 +440,59 @@ fn run(cli: Cli) -> Result<(), String> {
             id,
             x,
             y,
+            selector,
+            nth,
             button,
             count,
+            limits,
             delivery,
         } => {
             let handle = parse_window_id(&id)?;
             if count == 0 {
                 return Err("a click needs --count 1 or more".to_string());
             }
+            let position = match (selector, x, y) {
+                (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+                    return Err(
+                        "click takes either a point (x y) or --selector <selector>, not both"
+                            .to_string(),
+                    );
+                }
+                (Some(selector), None, None) => {
+                    let resolution = select::resolve(
+                        backend.as_ref(),
+                        handle,
+                        &selector,
+                        nth,
+                        limits.depth,
+                        limits.max_nodes,
+                    )?;
+                    for warning in &resolution.warnings {
+                        eprintln!("gentle-view: warning: {warning}");
+                    }
+                    resolution.element.center()
+                }
+                (None, Some(x), Some(y)) => {
+                    if nth.is_some() {
+                        return Err("--nth needs --selector: it picks between the elements a \
+                                    selector matches"
+                            .to_string());
+                    }
+                    Point { x, y }
+                }
+                (None, None, None) => {
+                    return Err("click needs a point (x y) or --selector <selector>".to_string());
+                }
+                (None, Some(_), None) | (None, None, Some(_)) => {
+                    return Err("click needs both x and y, or --selector <selector>".to_string());
+                }
+            };
             let button = MouseButton::from(button);
             let delivery = delivery.delivery();
             backend
                 .click(&ClickRequest {
                     window: handle,
-                    position: Point { x, y },
+                    position,
                     button,
                     count,
                     delivery,
@@ -408,14 +501,103 @@ fn run(cli: Cli) -> Result<(), String> {
             print_input(
                 &InputOutput::Click {
                     window_id: handle.0,
-                    x,
-                    y,
+                    x: position.x,
+                    y: position.y,
                     button,
                     count,
                     delivery,
                 },
                 cli.json,
             )
+        }
+        Command::Tree { id, limits } => {
+            let handle = parse_window_id(&id)?;
+            let tree = backend
+                .accessibility_tree(&TreeRequest {
+                    window: handle,
+                    depth: limits.depth,
+                    max_nodes: limits.max_nodes,
+                })
+                .map_err(|error| error.to_string())?;
+            let output = TreeOutput {
+                window_id: handle.0,
+                tree,
+            };
+            if cli.json {
+                print_json(&output)
+            } else {
+                println!("{}", render_tree(&output.tree));
+                Ok(())
+            }
+        }
+        Command::Find {
+            id,
+            selector,
+            limits,
+        } => {
+            let handle = parse_window_id(&id)?;
+            let search = select::search(
+                backend.as_ref(),
+                handle,
+                &selector,
+                limits.depth,
+                limits.max_nodes,
+            )?;
+            for warning in &search.warnings {
+                eprintln!("gentle-view: warning: {warning}");
+            }
+            let matches: Vec<AccessibilityNode> = search
+                .matches
+                .into_iter()
+                .map(|element| element.node)
+                .collect();
+            if cli.json {
+                print_json(&matches)
+            } else {
+                for node in &matches {
+                    println!("{}", select::line(node));
+                }
+                Ok(())
+            }
+        }
+        Command::Invoke {
+            id,
+            selector,
+            nth,
+            limits,
+        } => {
+            let handle = parse_window_id(&id)?;
+            let resolution = select::resolve(
+                backend.as_ref(),
+                handle,
+                &selector,
+                nth,
+                limits.depth,
+                limits.max_nodes,
+            )?;
+            for warning in &resolution.warnings {
+                eprintln!("gentle-view: warning: {warning}");
+            }
+            backend
+                .invoke_element(handle, &resolution.element.path)
+                .map_err(|error| error.to_string())?;
+            let output = InvokeOutput {
+                action: "invoke",
+                window_id: handle.0,
+                element: resolution.element.node,
+            };
+            if cli.json {
+                print_json(&output)
+            } else {
+                println!(
+                    "id: {}\ninvoked: {} \"{}\"\nbounds: {}",
+                    output.window_id,
+                    output.element.role,
+                    output.element.name,
+                    render_rect(output.element.bounds)
+                );
+                Ok(())
+            }
         }
         Command::Hover { id, x, y, delivery } => {
             let handle = parse_window_id(&id)?;
@@ -655,6 +837,71 @@ fn temporary_png_path() -> PathBuf {
         "gentle-view-screenshot-{}-{stamp}.png",
         std::process::id()
     ))
+}
+
+/// `tree --json` output: the window it read, and the tree with its size and
+/// whether a limit cut it off.
+#[derive(Debug, Serialize)]
+struct TreeOutput {
+    window_id: i64,
+    #[serde(flatten)]
+    tree: AccessibilityTree,
+}
+
+/// `invoke --json` output: the element the Invoke pattern pressed.
+#[derive(Debug, Serialize)]
+struct InvokeOutput {
+    action: &'static str,
+    window_id: i64,
+    element: AccessibilityNode,
+}
+
+/// The tree as an indented outline, one line per element.
+fn render_tree(tree: &AccessibilityTree) -> String {
+    let mut lines = Vec::new();
+    render_node(&tree.root, 0, &mut lines);
+    // A read that stopped at a limit left elements out: say so, never return a
+    // tree that looks complete.
+    if tree.truncated {
+        lines.push(format!(
+            "truncated: true ({} elements read; raise --depth or --max-nodes to read more)",
+            tree.nodes
+        ));
+    }
+    lines.join("\n")
+}
+
+fn render_node(node: &AccessibilityNode, level: u32, lines: &mut Vec<String>) {
+    let mut line = "  ".repeat(level as usize);
+    line.push_str(&node.role);
+    if !node.name.is_empty() {
+        line.push_str(&format!(" \"{}\"", node.name));
+    }
+    if !node.automation_id.is_empty() {
+        line.push_str(&format!(" automation_id={}", node.automation_id));
+    }
+    if !node.class_name.is_empty() {
+        line.push_str(&format!(" class={}", node.class_name));
+    }
+    line.push_str(if node.enabled {
+        " enabled"
+    } else {
+        " disabled"
+    });
+    if node.focused {
+        line.push_str(" focused");
+    }
+    if node.offscreen {
+        line.push_str(" offscreen");
+    }
+    if let Some(value) = &node.value {
+        line.push_str(&format!(" value=\"{value}\""));
+    }
+    line.push_str(&format!(" bounds: {}", render_rect(node.bounds)));
+    lines.push(line);
+    for child in &node.children {
+        render_node(child, level + 1, lines);
+    }
 }
 
 /// `focus --json` output.

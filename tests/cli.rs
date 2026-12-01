@@ -168,7 +168,7 @@ fn unknown_subcommand_exits_non_zero_with_a_message_on_stderr() {
 }
 
 #[test]
-fn doctor_reports_every_implemented_capability_and_the_rest_as_not_implemented() {
+fn doctor_reports_every_capability_as_implemented() {
     let output = run(&["doctor"]);
 
     assert!(
@@ -179,22 +179,12 @@ fn doctor_reports_every_implemented_capability_and_the_rest_as_not_implemented()
     );
 
     let text = stdout(&output);
-    for capability in [
-        "window listing",
-        "launch",
-        "focus/resize",
-        "capture",
-        "input",
-    ] {
+    for capability in CAPABILITIES {
         assert!(
             text.contains(&format!("  {capability}: implemented")),
             "doctor must report {capability} as implemented, got:\n{text}"
         );
     }
-    assert!(
-        text.contains("  accessibility: not implemented yet"),
-        "doctor must keep accessibility as not implemented yet, got:\n{text}"
-    );
 }
 
 #[test]
@@ -231,14 +221,10 @@ fn doctor_json_reports_the_status_of_every_capability() {
         "window_control",
         "capture",
         "input",
+        "accessibility",
     ] {
         assert_eq!(status(name), "implemented", "{name} must be implemented");
     }
-    assert_eq!(
-        status("accessibility"),
-        "not_implemented_yet",
-        "accessibility must stay not implemented yet"
-    );
 }
 
 #[test]
@@ -265,12 +251,151 @@ fn help_lists_every_window_command() {
         "hover",
         "drag",
         "scroll",
+        "tree",
+        "find",
+        "invoke",
     ] {
         assert!(
             text.contains(command),
             "--help must document the {command} command, got:\n{text}"
         );
     }
+}
+
+#[test]
+fn tree_help_documents_the_depth_and_node_limits() {
+    let output = run(&["tree", "--help"]);
+
+    assert!(
+        output.status.success(),
+        "tree --help exited with {}, stderr: {}",
+        output.status,
+        stderr(&output)
+    );
+    let text = stdout(&output);
+    for option in ["--depth", "--max-nodes"] {
+        assert!(
+            text.contains(option),
+            "tree --help must document {option}, got:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn tree_rejects_a_window_id_that_is_not_a_number() {
+    let output = run(&["tree", "abc"]);
+
+    assert!(!output.status.success(), "an invalid window id must fail");
+    assert!(
+        stderr(&output).contains("expected the decimal window id"),
+        "tree must explain which id it accepts, got stderr:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn tree_reports_a_window_id_that_does_not_exist() {
+    let output = run(&["tree", "12"]);
+
+    assert!(
+        !output.status.success(),
+        "tree of a window that does not exist must fail, but it exited with {} and printed:\n{}",
+        output.status,
+        stdout(&output)
+    );
+    assert!(
+        stderr(&output).contains("window 12 does not exist"),
+        "tree must say which window it could not read, got stderr:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn find_rejects_a_selector_it_cannot_read_and_says_what_works() {
+    let output = run(&["find", "123", "[id=\"save\"]"]);
+
+    assert!(!output.status.success(), "an unknown attribute must fail");
+    assert!(
+        stderr(&output).contains("unknown attribute \"id\"")
+            && stderr(&output).contains("name and automation_id"),
+        "find must explain the selector grammar it accepts, got stderr:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn find_reports_a_window_id_that_does_not_exist() {
+    let output = run(&["find", "12", "button"]);
+
+    assert!(
+        !output.status.success(),
+        "find in a window that does not exist must fail"
+    );
+    assert!(
+        stderr(&output).contains("window 12 does not exist"),
+        "find must say which window it could not read, got stderr:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn click_needs_a_point_or_a_selector() {
+    let output = run(&["click", "123"]);
+
+    assert!(
+        !output.status.success(),
+        "a click without a target must fail"
+    );
+    assert!(
+        stderr(&output).contains("click needs a point (x y) or --selector"),
+        "click must say which target it accepts, got stderr:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn click_takes_a_point_or_a_selector_but_not_both() {
+    let output = run(&["click", "123", "10", "10", "--selector", "button"]);
+
+    assert!(
+        !output.status.success(),
+        "a click with two targets must fail"
+    );
+    assert!(
+        stderr(&output).contains("either a point (x y) or --selector"),
+        "click must say it takes one target, got stderr:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn click_selector_reports_a_window_id_that_does_not_exist() {
+    let output = run(&["click", "12", "--selector", "button[name=\"Save\"]"]);
+
+    assert!(
+        !output.status.success(),
+        "a selector click on a window that does not exist must fail"
+    );
+    assert!(
+        stderr(&output).contains("window 12 does not exist"),
+        "click must say which window it could not read, got stderr:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn invoke_reports_a_window_id_that_does_not_exist() {
+    let output = run(&["invoke", "12", "button"]);
+
+    assert!(
+        !output.status.success(),
+        "invoke on a window that does not exist must fail"
+    );
+    assert!(
+        stderr(&output).contains("window 12 does not exist"),
+        "invoke must say which window it could not read, got stderr:\n{}",
+        stderr(&output)
+    );
 }
 
 #[test]

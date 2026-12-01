@@ -5,9 +5,9 @@
 //! Linux and macOS until those backends exist.
 
 use super::{
-    AccessibilityNode, Backend, Capture, CaptureRequest, ClickRequest, DragRequest, Error,
+    AccessibilityTree, Backend, Capture, CaptureRequest, ClickRequest, DragRequest, Error,
     InputDelivery, KeyChord, LaunchRequest, LaunchedWindow, Point, Result, ScrollRequest, Size,
-    WindowGeometry, WindowHandle, WindowInfo,
+    TreeRequest, WindowGeometry, WindowHandle, WindowInfo,
 };
 
 /// Backend used when no platform backend exists for the current OS.
@@ -82,7 +82,11 @@ impl Backend for UnsupportedBackend {
         unsupported()
     }
 
-    fn accessibility_tree(&self, _window: WindowHandle) -> Result<AccessibilityNode> {
+    fn accessibility_tree(&self, _request: &TreeRequest) -> Result<AccessibilityTree> {
+        unsupported()
+    }
+
+    fn invoke_element(&self, _window: WindowHandle, _path: &[usize]) -> Result<()> {
         unsupported()
     }
 }

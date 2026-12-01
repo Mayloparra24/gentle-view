@@ -9,9 +9,22 @@
 //! for them: a solid background, a red block in the top-left corner, an amber
 //! block in the middle and a green block in the bottom-right corner.
 //!
-//! Usage: `test_window [--maximized] [--log <path>] [title]`. `--help` prints
-//! the usage and exits without opening a window, so the tests can drive the
-//! `launch` timeout path.
+//! Usage: `test_window [--maximized] [--controls] [--log <path>] [title]`.
+//! `--help` prints the usage and exits without opening a window, so the tests
+//! can drive the `launch` timeout path.
+//!
+//! `--controls` adds the child controls a real dialog has — a `Save` and a
+//! `Cancel` button, a text field and an `Enable` checkbox — so UI Automation
+//! has something to expose as an accessibility tree and a selector can click or
+//! invoke:
+//!
+//! ```text
+//! window "gentle-view controls test"
+//!   button "Save"
+//!   button "Cancel"
+//!   edit ""
+//!   checkbox "Enable"
+//! ```
 //!
 //! With `--log <path>` the window appends one line per input message it
 //! receives, which is how the input tests check what actually arrived:
@@ -23,6 +36,8 @@
 //! mouse up right x=200 y=150
 //! mouse move x=200 y=150
 //! wheel dy=-360
+//! command save
+//! command enable
 //! ```
 
 use std::process::ExitCode;
@@ -45,10 +60,10 @@ fn windows_main() -> ExitCode {
     use windows::Win32::UI::WindowsAndMessaging::{
         CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG,
         PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWMAXIMIZED, ShowWindow, TranslateMessage,
-        WINDOW_EX_STYLE, WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW, WS_OVERLAPPEDWINDOW,
-        WS_VISIBLE,
+        WINDOW_EX_STYLE, WM_CHAR, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW,
+        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
     use windows::core::PCWSTR;
 
@@ -119,6 +134,18 @@ fn windows_main() -> ExitCode {
                 log_line(&format!("wheel dy={delta}"));
                 LRESULT(0)
             }
+            // A button press, whether the user clicked it or UI Automation
+            // invoked it, and the checkbox toggling both arrive here.
+            WM_COMMAND => {
+                let id = (wparam.0 & 0xffff) as i32;
+                match id {
+                    SAVE_ID => log_line("command save"),
+                    CANCEL_ID => log_line("command cancel"),
+                    CHECK_ID => log_line("command enable"),
+                    other => log_line(&format!("command id={other}")),
+                }
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 // SAFETY: posting the quit message is the documented way out of
                 // the message loop below; it does not depend on the window.
@@ -142,14 +169,16 @@ fn windows_main() -> ExitCode {
 
     let mut title = String::from("gentle-view test window");
     let mut maximized = false;
+    let mut controls = false;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--help" | "-h" => {
-                println!("usage: test_window [--maximized] [--log <path>] [title]");
+                println!("usage: test_window [--maximized] [--controls] [--log <path>] [title]");
                 return ExitCode::SUCCESS;
             }
             "--maximized" => maximized = true,
+            "--controls" => controls = true,
             "--log" => match arguments.next() {
                 Some(path) => {
                     let _ = LOG_PATH.set(std::path::PathBuf::from(path));
@@ -202,6 +231,9 @@ fn windows_main() -> ExitCode {
             }
         };
         let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
+        if controls {
+            create_controls(hwnd, HINSTANCE(instance.0));
+        }
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -211,6 +243,114 @@ fn windows_main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// Control ids of the child controls `--controls` creates, which is the id the
+/// window receives in `WM_COMMAND` and the id a selector can match.
+#[cfg(windows)]
+const SAVE_ID: i32 = 1001;
+#[cfg(windows)]
+const CANCEL_ID: i32 = 1002;
+#[cfg(windows)]
+const NOTE_ID: i32 = 1003;
+#[cfg(windows)]
+const CHECK_ID: i32 = 1004;
+
+/// Create the child controls of `--controls`: the two buttons, the text field
+/// and the checkbox of a small dialog, in one row each and inside the smallest
+/// client area the tests resize the window to.
+#[cfg(windows)]
+fn create_controls(
+    parent: windows::Win32::Foundation::HWND,
+    instance: windows::Win32::Foundation::HINSTANCE,
+) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BS_AUTOCHECKBOX, CreateWindowExW, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD,
+        WS_TABSTOP, WS_VISIBLE,
+    };
+    use windows::core::PCWSTR;
+
+    /// One control: class, text, id, and its client-area rectangle.
+    struct Control {
+        class: &'static str,
+        text: &'static str,
+        id: i32,
+        rect: (i32, i32, i32, i32),
+        /// Extra `BS_*` style of a button, `0` for none.
+        style: i32,
+    }
+
+    let controls = [
+        Control {
+            class: "BUTTON",
+            text: "Save",
+            id: SAVE_ID,
+            rect: (8, 8, 88, 26),
+            style: 0,
+        },
+        Control {
+            class: "BUTTON",
+            text: "Cancel",
+            id: CANCEL_ID,
+            rect: (104, 8, 88, 26),
+            style: 0,
+        },
+        Control {
+            class: "EDIT",
+            text: "",
+            id: NOTE_ID,
+            rect: (8, 44, 184, 24),
+            style: 0,
+        },
+        Control {
+            class: "BUTTON",
+            text: "Enable",
+            id: CHECK_ID,
+            rect: (8, 76, 120, 24),
+            // The auto-checkbox style is what makes both the window and UI
+            // Automation treat this button as a checkbox.
+            style: BS_AUTOCHECKBOX,
+        },
+    ];
+
+    for control in controls {
+        let class: Vec<u16> = control
+            .class
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let text: Vec<u16> = control
+            .text
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let (x, y, width, height) = control.rect;
+        // SAFETY: the parent belongs to this thread, both strings outlive the
+        // call, and the id is the handle value Win32 expects for a child
+        // control.
+        let created = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                PCWSTR(class.as_ptr()),
+                PCWSTR(text.as_ptr()),
+                WINDOW_STYLE((WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | control.style as u32),
+                x,
+                y,
+                width,
+                height,
+                Some(parent),
+                Some(HMENU(control.id as isize as *mut core::ffi::c_void)),
+                Some(instance),
+                None,
+            )
+        };
+        if let Err(error) = created {
+            eprintln!(
+                "test_window: cannot create the {} control: {error}",
+                control.text
+            );
+        }
+    }
 }
 
 /// File the window appends one line per received input to, when a test asks for

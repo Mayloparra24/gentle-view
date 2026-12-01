@@ -10,11 +10,15 @@ use common::mcp::McpClient;
 use serde_json::{Value, json};
 
 /// Every tool the server exposes, in the alphabetical order `tools/list` uses.
-const TOOLS: [&str; 11] = [
+const TOOLS: [&str; 15] = [
     "click",
+    "click_element",
     "drag",
+    "find_elements",
     "focus",
+    "get_tree",
     "hover",
+    "invoke_element",
     "launch",
     "list_windows",
     "press_keys",
@@ -125,6 +129,68 @@ fn mcp_every_tool_documents_the_arguments_the_cli_takes() {
     assert_eq!(
         properties("scroll"),
         ["at", "delta_x", "delta_y", "no_focus", "window_id"]
+    );
+    assert_eq!(properties("get_tree"), ["depth", "max_nodes", "window_id"]);
+    assert_eq!(
+        properties("find_elements"),
+        ["depth", "max_nodes", "selector", "window_id"]
+    );
+    assert_eq!(
+        properties("click_element"),
+        [
+            "button",
+            "count",
+            "depth",
+            "max_nodes",
+            "no_focus",
+            "nth",
+            "selector",
+            "window_id"
+        ]
+    );
+    assert_eq!(
+        properties("invoke_element"),
+        ["depth", "max_nodes", "nth", "selector", "window_id"]
+    );
+}
+
+#[test]
+fn mcp_a_selector_the_parser_rejects_is_a_tool_error_with_the_same_message() {
+    let mut client = McpClient::start();
+
+    let result = client.call_tool(
+        "find_elements",
+        json!({"window_id": MISSING_WINDOW, "selector": "[id=\"save\"]"}),
+    );
+
+    assert_eq!(
+        result["isError"], true,
+        "an unknown selector attribute must be a tool error, got:\n{result}"
+    );
+    let text = text_of(&result);
+    assert!(
+        text.contains("unknown attribute \"id\"") && text.contains("name and automation_id"),
+        "find_elements must reuse the selector parser of the CLI, got:\n{text}"
+    );
+}
+
+#[test]
+fn mcp_invoke_element_of_a_missing_window_is_a_tool_error() {
+    let mut client = McpClient::start();
+
+    let result = client.call_tool(
+        "invoke_element",
+        json!({"window_id": MISSING_WINDOW, "selector": "button"}),
+    );
+
+    assert_eq!(
+        result["isError"], true,
+        "a window that does not exist must be a tool error, got:\n{result}"
+    );
+    let text = text_of(&result);
+    assert!(
+        text.contains(&format!("window {MISSING_WINDOW} does not exist")),
+        "invoke_element must report the same message the CLI prints, got:\n{text}"
     );
 }
 
