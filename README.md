@@ -46,23 +46,162 @@ work there.
 
 ## Requirements
 
-- Windows 10 (1903 or newer) or Windows 11.
-- Rust installed with [rustup](https://rustup.rs), using the **MSVC** toolchain:
-  `x86_64-pc-windows-msvc`, the rustup default host on Windows. The
-  `windows-gnu` toolchain is **not supported**: linking fails with
+- Windows 10 (1903 or newer) or Windows 11. Linux (X11) and macOS are not
+  supported yet.
+- Nothing else to run it: the releases are prebuilt for
+  `x86_64-pc-windows-msvc`, so no Rust toolchain and no Visual Studio are
+  needed.
+- Node.js 18 or newer only if you install through npm (`npx` /
+  `npm install -g`). The PowerShell installer needs PowerShell 5.0 or newer,
+  which Windows 10 already ships.
+- A target app: any GPUI desktop application, built as a normal binary.
+- To [build from source](#build-from-source): Rust installed with
+  [rustup](https://rustup.rs) on the **MSVC** toolchain
+  `x86_64-pc-windows-msvc`, the rustup default host on Windows; Visual Studio
+  Build Tools with the "Desktop development with C++" workload, which provides
+  `link.exe`; and `cargo` on `PATH`. The `windows-gnu` toolchain is **not
+  supported**: linking fails with
   `error calling dlltool 'dlltool.exe': program not found` unless MinGW binutils
   are installed on `PATH`.
-- Visual Studio Build Tools with the "Desktop development with C++" workload,
-  which provides `link.exe`. A Visual Studio installation that includes that
-  workload works too.
-- `cargo` on `PATH`.
-- A target app: any GPUI desktop application, built as a normal binary.
-
-Linux (X11) and macOS are not supported yet.
 
 ## Install (humans)
 
-First check which toolchain you are on:
+The Windows binary is built and published by CI from the first tagged release
+on. **No release has been published yet**, so the npm package and the PowerShell
+installer below start working as soon as the first `v*` tag is pushed; until
+then, use [Build from source](#build-from-source).
+
+### npm / npx
+
+Node.js 18 or newer is the only requirement. To try it without installing
+anything permanently:
+
+```bash
+npx -y gentle-view --version
+npx -y gentle-view doctor
+```
+
+To keep the command on `PATH`:
+
+```bash
+npm install -g gentle-view
+gentle-view --version
+```
+
+The package carries no binary of its own: on install it downloads the
+`x86_64-pc-windows-msvc` zip of its own version from the GitHub Release and
+exposes `gentle-view` as its command, so `npx -y gentle-view <command>` and a
+global `gentle-view <command>` are the same program. An offline machine cannot
+install it this way.
+
+### PowerShell installer
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://github.com/Mayloparra24/gentle-view/releases/latest/download/gentle-view-installer.ps1 | iex"
+```
+
+The script fetches the same zip, installs `gentle-view.exe` into
+`%CARGO_HOME%\bin` (`%USERPROFILE%\.cargo\bin` when `CARGO_HOME` is unset), the
+directory `cargo install` uses, and adds it to the user `PATH` when it is
+missing. Open a new shell, then verify:
+
+```powershell
+gentle-view --version
+gentle-view doctor
+```
+
+### Register the MCP server
+
+`gentle-view mcp` is a stdio MCP server, so any MCP client can run it: the
+command is `npx` with the arguments `-y gentle-view mcp`, or the command
+`gentle-view` with the argument `mcp` once the CLI is installed globally. Each
+client stores that in its own file or command.
+
+**Claude Code**
+
+```bash
+claude mcp add --transport stdio gentle-view -- npx -y gentle-view mcp
+```
+
+**OpenAI Codex CLI**, in `~/.codex/config.toml` (or
+`codex mcp add gentle-view -- npx -y gentle-view mcp`)
+
+```toml
+[mcp_servers.gentle-view]
+command = "npx"
+args = ["-y", "gentle-view", "mcp"]
+```
+
+**Cursor**, **VS Code / GitHub Copilot** (`.cursor/mcp.json`; `.mcp.json` at the
+workspace root, or `~/.copilot/mcp-config.json` for Copilot) and most other
+clients that keep an `mcpServers` object
+
+```json
+{
+  "mcpServers": {
+    "gentle-view": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "gentle-view", "mcp"]
+    }
+  }
+}
+```
+
+**Gemini CLI**, in `settings.json` (its entries have no `type` field)
+
+```json
+{
+  "mcpServers": {
+    "gentle-view": {
+      "command": "npx",
+      "args": ["-y", "gentle-view", "mcp"]
+    }
+  }
+}
+```
+
+**OpenCode**, in `opencode.json`
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "gentle-view": {
+        "type": "local",
+        "command": ["npx", "-y", "gentle-view", "mcp"]
+      }
+    }
+  }
+}
+```
+
+**Pi**, user-level in `~/.pi/agent/mcp.json` (add `-l` to write the project's
+`.pi/mcp.json`, which Pi reads only in a trusted project). The file uses the
+same `mcpServers` shape as Gemini CLI above.
+
+```bash
+pi mcp add gentle-view -- npx -y gentle-view mcp
+pi mcp list   # connects and lists the tools
+```
+
+**Gentle Shell** runs Pi's `mcp` command against its own home
+(`~/.gentle-shell/agent/mcp.json` by default), which is separate from Pi's, so
+register it there too if you use Gentle Shell:
+
+```bash
+gentle-shell mcp add gentle-view -- npx -y gentle-view mcp
+gentle-shell mcp list
+```
+
+Any other client takes the same command and arguments in its own MCP
+configuration. The server adds no state of its own, so there is nothing else to
+set.
+
+### Build from source
+
+For contributors, and for a machine without npm or PowerShell 5. First check
+which toolchain you are on:
 
 ```bash
 rustup show
@@ -118,58 +257,70 @@ on this machine. Follow these steps in order and do not skip any.
    - This tool supports Windows 10 (1903+) and Windows 11 only.
    - On Linux or macOS, stop here and report that the platform is unsupported.
 
-2. Check the Rust toolchain.
-   - Run `rustc --version` and `cargo --version`.
-   - If both print a version, go to step 3.
-   - If either is missing, install Rust with rustup:
-     - Windows (PowerShell): `winget install --id Rustlang.Rustup`
-     - After installing, open a new shell and re-run `cargo --version`.
+2. Install the prebuilt binary. npm first.
+   - Run `node --version`. If it prints v18 or newer, run:
+     `npm install -g gentle-view`
+   - If Node.js is missing or older, use the PowerShell installer instead:
+     `powershell -ExecutionPolicy ByPass -c "irm https://github.com/Mayloparra24/gentle-view/releases/latest/download/gentle-view-installer.ps1 | iex"`
+   - The project is early: no release is published yet, so both paths can fail
+     with a 404 or `No matching version found` until the first tag is pushed.
+     In that case go to step 5 and build from source. Report which path failed
+     and its exact error.
 
-3. Check that the active toolchain is the MSVC one.
-   - Run: `rustup show`
-   - Look at the active toolchain and at `Default host`. It must be
-     `x86_64-pc-windows-msvc`, the rustup default on Windows.
-   - If the active toolchain ends in `-gnu`, run:
-     `rustup toolchain install stable-msvc`
-     and add `+stable-msvc` to every cargo command below, for example
-     `cargo +stable-msvc install ...`. The `windows-gnu` toolchain is not
-     supported: it fails with `dlltool.exe: program not found`.
-
-4. Install the CLI.
-   - Run: `cargo install --git https://github.com/Mayloparra24/gentle-view --locked`
-   - If step 3 switched toolchains, run instead:
-     `cargo +stable-msvc install --git https://github.com/Mayloparra24/gentle-view --locked`
-   - The install takes a few minutes; a nonzero exit code is a failure.
-
-5. Verify the install.
+3. Verify the install.
    - Run: `gentle-view --version`
      Expected output: `gentle-view <version>`, for example `gentle-view 0.1.0`.
+     If the command is not found, open a new shell, or run
+     `npx -y gentle-view --version`.
    - Run: `gentle-view doctor --json`
      Expected: one JSON object with the keys `os`, `arch`, `backend` and
      `capabilities`. On Windows, `os` is "windows" and `backend` is "windows".
      `window_listing`, `launch`, `window_control`, `capture`, `input` and
      `accessibility` all report "implemented".
 
-6. If step 4 failed because the linker is missing (`link.exe not found` or any
-   other linker error), install the Visual Studio C++ build tools, open a NEW
-   shell, and repeat step 4:
-   `winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`
-   A new shell may be needed before `link.exe` is on `PATH`.
-
-7. Optional, and recommended when the agent is going to review a desktop app:
-   register the MCP server, so the agent drives the app with tools instead of
-   shell commands.
-   - Claude Code: `claude mcp add gentle-view -- gentle-view mcp`
-   - Any other client that keeps its servers in a JSON `mcpServers` block:
-     add `"gentle-view": { "command": "gentle-view", "args": ["mcp"] }`.
+4. Register the MCP server in the client you are running in, so the app can be
+   driven with tools instead of shell commands.
+   - It is a stdio server: the command is `npx` and the arguments are `-y`,
+     `gentle-view` and `mcp`. With the CLI on PATH the command is `gentle-view`
+     and the argument is `mcp`.
+   - Claude Code: `claude mcp add --transport stdio gentle-view -- npx -y gentle-view mcp`
+   - OpenAI Codex CLI: `codex mcp add gentle-view -- npx -y gentle-view mcp`
+   - Cursor: in `.cursor/mcp.json`, under `mcpServers`, the entry
+     `"gentle-view": { "type": "stdio", "command": "npx", "args": ["-y", "gentle-view", "mcp"] }`
+   - VS Code / GitHub Copilot: the same `mcpServers` entry in `.mcp.json` at the
+     workspace root, or in `~/.copilot/mcp-config.json`
+   - Gemini CLI: the same entry without `type`, under `mcpServers` in
+     `settings.json`
+   - OpenCode: in `opencode.json`,
+     `"mcp": { "servers": { "gentle-view": { "type": "local", "command": ["npx", "-y", "gentle-view", "mcp"] } } }`
+   - Any other client: the same command and arguments in its own MCP config.
    - Do not install a wrapper, a proxy or a different server for this: the CLI
-     you installed in step 4 serves it with its own `mcp` subcommand.
+     serves it with its own `mcp` subcommand.
 
-8. If any other step failed, report back with:
+5. Fallback, only if step 2 failed: build from source.
+   - Run `rustc --version` and `cargo --version`. If either is missing, install
+     Rust with `winget install --id Rustlang.Rustup`, open a new shell and
+     re-run.
+   - Run: `rustup show`
+     The active toolchain and `Default host` must be `x86_64-pc-windows-msvc`.
+     If the active toolchain ends in `-gnu`, run
+     `rustup toolchain install stable-msvc` and add `+stable-msvc` to the cargo
+     command below. The `windows-gnu` toolchain is not supported: it fails with
+     `dlltool.exe: program not found`.
+   - Run: `cargo install --git https://github.com/Mayloparra24/gentle-view --locked`
+     (or `cargo +stable-msvc install ...` after switching toolchains). The
+     install takes a few minutes; a nonzero exit code is a failure.
+   - If it stops with `link.exe not found`, install the Visual Studio C++ build
+     tools, open a NEW shell, and repeat:
+     `winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`
+   - Then repeat step 3.
+
+6. If any step failed, report back with:
    - the exact command you ran,
    - its exit code,
    - the full error output,
-   - the output of `rustc --version`, `cargo --version` and `rustup show`.
+   - the output of `node --version` (or that it is missing),
+     `rustc --version`, `cargo --version` and `rustup show`.
    Do not retry with a different tool, a fork or a manual `git clone`; report
    the failure instead.
 ```
@@ -182,28 +333,14 @@ back as an image it can look at instead of a path it has to open. Asking an
 agent to review the visual changes of a PR means one conversation, not a list of
 shell commands to copy.
 
-Register it once. In Claude Code:
+Register it once, in whatever client you use: every client that speaks stdio
+MCP runs the same server. The command is `npx` and the arguments are `-y`,
+`gentle-view` and `mcp`, so a client whose configuration takes a command and its
+arguments needs nothing else. [Register the MCP server](#register-the-mcp-server)
+above has the exact snippet for Claude Code, Codex, Cursor, Copilot, Gemini CLI
+and OpenCode.
 
-```bash
-claude mcp add gentle-view -- gentle-view mcp
-```
-
-Any other client that keeps its servers in a JSON `mcpServers` block (Cursor and
-most others; a client that uses TOML or a settings screen takes the same command
-and argument) reads this:
-
-```json
-{
-  "mcpServers": {
-    "gentle-view": {
-      "command": "gentle-view",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-The server adds no state of its own: it starts when the client starts it and
+The MCP server adds no state of its own: it starts when the client starts it and
 drives whatever window you point it at, so there is nothing else to configure.
 `gentle-view doctor` reports it as `mcp_server: stdio`.
 
@@ -619,6 +756,11 @@ Every test kills the app it started, even when it fails, every `gentle-view` cal
 has a 60 second deadline, and the group runs one test at a time because a desktop
 has one foreground window and one mouse cursor. A headless machine skips the
 group: `cargo test --test cli`, or `cargo test -- --skip desktop_`.
+
+CI (`.github/workflows/ci.yml`) runs on every pull request and on `main`, on a
+Windows runner: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
+and `cargo test --lib --test cli --test mcp`. The desktop tests are not part of
+CI; run them locally before a change that touches windows, capture or input.
 
 ## Roadmap
 
