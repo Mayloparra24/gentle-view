@@ -17,11 +17,32 @@ today; everything else is on the [roadmap](#roadmap).
 | `gentle-view --version` | Print the version |
 | `gentle-view --help` | Print the available commands |
 | `gentle-view doctor` / `doctor --json` | Report the OS, the CPU architecture, the active OS backend and the status of each capability |
+| `gentle-view windows` | List the visible top-level windows with their id, pid, process name, title and bounds |
+| `gentle-view launch` | Start a program and print the first window it opens |
+| `gentle-view focus` | Bring a window to the foreground |
+| `gentle-view resize` | Set the client area of a window to an exact size |
+| `gentle-view screenshot` | Capture a window as a PNG file with Windows Graphics Capture |
+| `gentle-view type` | Type Unicode text into a window, independent of the keyboard layout |
+| `gentle-view key` | Press a key, a shortcut (`ctrl+shift+p`) or a sequence of shortcuts |
+| `gentle-view click` / `hover` / `drag` | Click, move and drag at a client-area pixel, with any mouse button |
+| `gentle-view tree` | Read the UI Automation accessibility tree of a window, as an indented outline or nested JSON |
+| `gentle-view find` | Print every element a selector matches, with its bounds |
+| `gentle-view click --selector` / `invoke` | Click the middle of a matched element, or press it through its Invoke pattern |
+| `gentle-view scroll` | Scroll with the mouse wheel, at the middle of the window or at a pixel |
+| `gentle-view mcp` | Serve the same capabilities as tools over the Model Context Protocol, so an agent drives a window and gets screenshots as images |
 
-Window listing, launching, screenshots, typing, clicks and the accessibility tree
-are defined in the code but not implemented yet: `doctor` reports them as
-`not implemented yet` and every backend call returns an error instead of
-pretending to work.
+`doctor` reports every capability as implemented. What a window's accessibility
+tree actually holds depends on how much the app annotates: a GPUI app built with
+AccessKit exposes its widgets, while a build without it may expose a single
+pane. The tool reads what the app exposes and never asks it to cooperate, so the
+[notes below](#read-the-accessibility-tree-and-act-on-an-element) are worth
+reading before a selector is written.
+
+The spike that measures all of this against a real GPUI app — a window, exact
+sizes, screenshots while covered, typing, shortcuts, `--no-focus`, selectors,
+`invoke` and the accessibility tree — is recorded in
+[`docs/spikes/windows.md`](docs/spikes/windows.md), together with what does not
+work there.
 
 ## Requirements
 
@@ -126,8 +147,8 @@ on this machine. Follow these steps in order and do not skip any.
    - Run: `gentle-view doctor --json`
      Expected: one JSON object with the keys `os`, `arch`, `backend` and
      `capabilities`. On Windows, `os` is "windows" and `backend` is "windows".
-     Every capability currently reports "not_implemented_yet"; that is expected
-     for this early version and is not an install failure.
+     `window_listing`, `launch`, `window_control`, `capture`, `input` and
+     `accessibility` all report "implemented".
 
 6. If step 4 failed because the linker is missing (`link.exe not found` or any
    other linker error), install the Visual Studio C++ build tools, open a NEW
@@ -135,7 +156,16 @@ on this machine. Follow these steps in order and do not skip any.
    `winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`
    A new shell may be needed before `link.exe` is on `PATH`.
 
-7. If any other step failed, report back with:
+7. Optional, and recommended when the agent is going to review a desktop app:
+   register the MCP server, so the agent drives the app with tools instead of
+   shell commands.
+   - Claude Code: `claude mcp add gentle-view -- gentle-view mcp`
+   - Any other client that keeps its servers in a JSON `mcpServers` block:
+     add `"gentle-view": { "command": "gentle-view", "args": ["mcp"] }`.
+   - Do not install a wrapper, a proxy or a different server for this: the CLI
+     you installed in step 4 serves it with its own `mcp` subcommand.
+
+8. If any other step failed, report back with:
    - the exact command you ran,
    - its exit code,
    - the full error output,
@@ -144,10 +174,90 @@ on this machine. Follow these steps in order and do not skip any.
    the failure instead.
 ```
 
+## Use it from an AI agent (MCP)
+
+`gentle-view mcp` is the same tool as a [Model Context Protocol](https://modelcontextprotocol.io)
+server over stdio: an agent gets the commands as tools, and a screenshot comes
+back as an image it can look at instead of a path it has to open. Asking an
+agent to review the visual changes of a PR means one conversation, not a list of
+shell commands to copy.
+
+Register it once. In Claude Code:
+
+```bash
+claude mcp add gentle-view -- gentle-view mcp
+```
+
+Any other client that keeps its servers in a JSON `mcpServers` block (Cursor and
+most others; a client that uses TOML or a settings screen takes the same command
+and argument) reads this:
+
+```json
+{
+  "mcpServers": {
+    "gentle-view": {
+      "command": "gentle-view",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+The server adds no state of its own: it starts when the client starts it and
+drives whatever window you point it at, so there is nothing else to configure.
+`gentle-view doctor` reports it as `mcp_server: stdio`.
+
+The tools are the commands, with the same arguments and the same window ids:
+
+| Tool | What it does |
+|---|---|
+| `list_windows` | List the visible windows, optionally filtered by `pid` and `title` |
+| `launch` | Start a program, wait for its first window and report it |
+| `focus` | Bring a window to the foreground |
+| `resize` | Set the client area to an exact `size`, for example `1280x720` |
+| `screenshot` | Return the window as a PNG image, with its width, height and window id |
+| `type_text` | Type Unicode text; a newline types Enter |
+| `press_keys` | Press a key, a shortcut or a sequence of shortcuts (`"ctrl+k ctrl+s"`) |
+| `click` | Click a client point, with any button and any number of clicks |
+| `hover` | Move the mouse to a client point |
+| `drag` | Press, move and release between two client points |
+| `scroll` | Scroll with the wheel, at a point or at the middle of the window |
+| `get_tree` | Read the accessibility tree: roles, names, automation ids, class names, enabled/focused/offscreen, values and client-area bounds |
+| `find_elements` | Every element a selector matches, with its bounds |
+| `click_element` | Click the middle of the element a selector matches (`nth` when several match) |
+| `invoke_element` | Press the element a selector matches through its Invoke pattern, without the mouse |
+
+Every coordinate and size is the same physical pixel of a screenshot of the
+window's client area, exactly as in the command line. The input tools also take
+`no_focus` for the post-message delivery described below, and `screenshot` takes
+`frame` for the whole window and `save_path` to also write the PNG where you can
+open it later.
+
+A review of one change, as the agent calls it:
+
+```text
+1. list_windows   {"title": "gentle-shell"}          → the window id, or
+   launch         {"program": "C:\\path\\to\\app.exe"}
+2. resize         {"window_id": 131072, "size": "1280x720"}
+3. screenshot     {"window_id": 131072}              → the image, 1280x720
+   get_tree       {"window_id": 131072}              → the elements and their bounds
+4. click_element  {"window_id": 131072, "selector": "button[name=\"Save\"]"}
+   click          {"window_id": 131072, "x": 420, "y": 180}
+   type_text      {"window_id": 131072, "text": "hola ñandú"}
+5. screenshot     {"window_id": 131072, "save_path": "after.png"}
+```
+
+A tool that fails — a window id that does not exist, a minimized window, a point
+outside the client area, an unknown key — answers with `isError: true` and the
+same message the command line prints. The server keeps running, so the agent
+reads the message and corrects the call instead of losing the connection. Only
+protocol messages travel on stdout; warnings and anything else the server has to
+say go to stderr, as an MCP client expects.
+
 ## Usage
 
-Every command accepts the global `--json` flag, which prints one JSON object per
-invocation so an agent can parse the result.
+Every command accepts the global `--json` flag, which prints the answer as JSON
+(one object, or one array for `windows`) so an agent can parse the result.
 
 ```bash
 # What platform is this, and what does the backend support?
@@ -164,34 +274,366 @@ Plain-text `doctor` output looks like this:
 os: windows
 arch: x86_64
 backend: windows
+mcp_server: stdio
 capabilities:
-  window listing: not implemented yet
-  launch: not implemented yet
-  capture: not implemented yet
-  input: not implemented yet
-  accessibility: not implemented yet
+  window listing: implemented
+  launch: implemented
+  focus/resize: implemented
+  capture: implemented
+  input: implemented
+  accessibility: implemented
 ```
 
 Exit codes: `0` on success, non-zero with a message on stderr on error.
+
+### Every coordinate and size is a physical pixel
+
+At start `gentle-view` marks itself per-monitor DPI aware (v2), so neither
+Windows nor the tool scales the numbers it prints or accepts: a window on a
+150%-scaled monitor reports the same coordinates and sizes a screenshot of it
+would have. That is what makes `resize` reproducible across machines.
+
+### List the windows
+
+```bash
+gentle-view windows                     # every visible top-level window
+gentle-view windows --json              # the same as a JSON array
+gentle-view windows --pid 8123          # only windows of that process
+gentle-view windows --title gentle      # only titles containing "gentle"
+```
+
+`--title` is a case-insensitive substring match, and both filters can be
+combined. Hidden windows and windows Windows cloaked (another virtual desktop, a
+suspended app) are not listed. Text output is one block per window:
+
+```text
+id: 131072
+pid: 8123
+process_name: notepad.exe
+title: Untitled - Notepad
+bounds: x=120 y=140 width=800 height=600
+```
+
+The `id` is the native window handle as a decimal integer; every other command
+addresses a window by it.
+
+### Start an app
+
+```bash
+gentle-view launch -- notepad.exe
+gentle-view launch --timeout 40 -- "C:\path\to\app.exe" --some-flag
+gentle-view launch --json -- notepad.exe
+```
+
+`launch` starts the program, waits until a visible top-level window belonging to
+that process **or to one of the processes it started** appears, and prints it in
+the same shape as `windows`, plus the pid of the process it started. The default
+wait is 20 seconds; `--timeout` changes it. A program that cannot be started, or
+that opens no window in time, exits non-zero with the reason on stderr.
+
+That is why the started pid and the pid inside the window block can differ: an
+app that hands its window to another process (Notepad starts, then the real
+Notepad opens the window) reports them apart. Address the window by its `id`, or
+look it up with `windows --pid <pid of the window>`.
+
+The app keeps running after `gentle-view` exits, so the window it printed stays
+available for the next commands. The tool does not change the environment of the
+app: it inherits the one of the `gentle-view` process, so an agent that needs a
+throwaway config directory sets the variables (`APPDATA`, `HOME`, …) before it
+runs `gentle-view`, and the app inherits them.
+
+### Drive a window
+
+```bash
+# Find an app that is already running, or start one and use the id it printed
+gentle-view windows --title gentle
+gentle-view focus 131072
+gentle-view resize 131072 1280x720
+```
+
+`focus` brings the window to the foreground. Windows only lets the foreground
+process raise a window (`ForegroundLockTimeout`), so `focus` uses the standard
+input-attachment workaround and then **verifies** `GetForegroundWindow`: when
+Windows keeps another window in the foreground it exits non-zero and says so
+instead of claiming success. Clicking the app once and retrying is the usual
+fix.
+
+`resize` sets the **client area** — the part you can screenshot, without the
+title bar and borders — to exactly `<width>x<height>` physical pixels, then
+prints the geometry it ended up with:
+
+```text
+id: 131072
+bounds: x=120 y=140 width=816 height=639
+client_size: 800x600
+```
+
+The window manager can refuse a size (a window larger than the screen, or one
+with a fixed size); `resize` then exits non-zero and reports the client size the
+window actually kept, so a later screenshot is never silently the wrong size.
+
+### Capture a screenshot
+
+```bash
+gentle-view screenshot 131072                  # a PNG in the temporary directory
+gentle-view screenshot 131072 -o shot.png      # a PNG at a path you choose
+gentle-view screenshot 131072 --frame          # the whole window, title bar included
+gentle-view screenshot 131072 --json           # path, width, height, window_id, frame
+```
+
+`screenshot` asks Windows Graphics Capture for the window, which is what makes it
+work **while the window is behind other windows**: an agent can drive an app
+without bringing it to the front and taking the focus from what you are doing.
+The capture stays in memory as pixels and is written as one PNG, so the same
+capture feeds the MCP server later. Text output is the file and its size:
+
+```text
+path: C:\Users\you\AppData\Local\Temp\gentle-view-screenshot-8123-1734567890123-0.png
+width: 800
+height: 600
+```
+
+Without `-o` the file gets a unique name in the system temporary directory, and
+the path is printed so you can open or attach it.
+
+By default the picture is the **client area** only: the part the app draws
+itself, which for a GPUI app includes its own title bar. That is the area
+`resize` controls, so `gentle-view resize 131072 800x600` followed by
+`screenshot` gives an 800x600 PNG — a size a base-vs-head comparison can diff.
+`--frame` keeps the whole window as Windows composes it, title bar and borders
+included. `--timeout` (10 seconds by default) bounds the wait for a frame.
+
+What does not work, and why:
+
+- **A minimized window cannot be captured.** Windows Graphics Capture only draws
+  a window while it is on screen, so `screenshot` exits non-zero and tells you to
+  bring the window back with `gentle-view focus <id>`, instead of writing a black
+  image.
+- **The mouse cursor and the yellow capture border** are turned off where Windows
+  allows it, and hiding them needs a capability an unpackaged program may not
+  hold. When Windows refuses, the PNG is still written and the refusal is
+  reported on stderr (and in a `warnings` array of `--json`).
+- **Older Windows 10 builds** (before version 2004) always keep the yellow
+  border; there is no way to hide it there.
+
+### Type, press keys and use the mouse
+
+```bash
+# Type Unicode text: accents, emoji and any other character arrive as they are,
+# whatever the keyboard layout of the machine is.
+gentle-view type 131072 "hola ñandú 🚀"
+
+# One shortcut, by virtual key: ctrl+s is the S key on any layout.
+gentle-view key 131072 ctrl+shift+p
+
+# A sequence of shortcuts, pressed in that order.
+gentle-view key 131072 "ctrl+k ctrl+s"
+
+# A command palette flow: open it, type the command, run it.
+gentle-view key 131072 ctrl+shift+p
+gentle-view type 131072 "Change Theme"
+gentle-view key 131072 enter
+
+# Mouse: a client point, a button and how many clicks, a hover, a drag, the wheel.
+gentle-view click 131072 420 180
+gentle-view click 131072 420 180 --button right --count 2
+gentle-view hover 131072 420 180
+gentle-view drag 131072 100 400 600 400
+gentle-view scroll 131072 -3                 # three notches down, at the middle
+gentle-view scroll 131072 -3 --at 420 180    # ... at a client point
+```
+
+Every input command prints what it sent and, with `--json`, one object that
+describes it (`action`, `window_id`, the text or the point, the button, the
+count, `delivery`).
+
+`type` sends the text as Unicode code units, so no keyboard layout can change
+what arrives, and a newline types **Enter**. `key` addresses the key by
+virtual-key code: a letter `a`-`z` or a digit `0`-`9` is the same physical key on
+every layout (`ctrl+s` is `VK_S` on a Spanish keyboard too). The modifiers are
+`ctrl` (`control`), `shift`, `alt` and `win` (`super`, `meta`); the named keys
+are `enter`, `esc` (`escape`), `tab`, `space`, `backspace`, `delete`, `insert`,
+`home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right` and `f1` to
+`f24`. Names are case-insensitive, and an unknown name exits non-zero with the
+list of valid ones.
+
+A single other character (a punctuation key such as `/`, `,`, `.`, `-`, `[` or
+`ñ`) has no fixed key: `key` resolves it with the keyboard layout of the
+**target window** (`VkKeyScanExW`), so the app receives that character, plus the
+`shift`, `ctrl` or `alt` that layout needs for it. Pointing at the character is
+therefore reliable; the same chord can be a different physical key on a machine
+with another layout.
+
+### Every coordinate is a pixel of a screenshot
+
+`click`, `hover`, `drag` and `scroll --at` take **client-area physical pixels**:
+`(0, 0)` is the top-left corner of the client area and `(width - 1, height - 1)`
+its bottom-right corner — exactly the pixels a default `screenshot` of that
+window shows, so an agent can point at what it saw:
+
+```bash
+gentle-view screenshot 131072 -o before.png   # an 800x600 PNG of the client area
+gentle-view click 131072 400 300              # the middle pixel of that PNG
+```
+
+A point outside the client area is rejected before anything is sent, with a
+message that says how large the client area is. `scroll` uses the middle of the
+client area when `--at` is missing and prints the point it scrolled at. The
+target app must be DPI aware for its own messages to carry those same numbers;
+GPUI apps are, and so is `examples/test_window.rs`.
+
+### Input never lands in another app
+
+By default every input command brings the window to the foreground with the same
+logic as `focus`, **checks that it really is the foreground window**, and only
+then sends the input. When another window keeps the foreground the command exits
+non-zero without sending anything: typing into whatever app you are working in
+would be worse than an error. A mouse command also refuses a client point that
+another window covers, for the same reason.
+
+`--no-focus` (experimental) is the alternative: it posts the input messages
+(`WM_KEYDOWN`, `WM_KEYUP`, `WM_CHAR`, `WM_MOUSE*`, `WM_MOUSEWHEEL`) straight to
+the window, so the foreground window, the mouse cursor and your own input stay
+where they are. Whether an app reacts depends on how it reads its input —
+keyboard state read with `GetKeyState` does not move, for example. Measured on a
+real GPUI app (see [`docs/spikes/windows.md`](docs/spikes/windows.md)): `type`
+and mouse clicks arrive, and **a shortcut does not** — GPUI reads the modifiers
+with `GetKeyState`, so `ctrl+s` posted this way leaks an `s` into the app instead
+of firing the binding. Prefer the default delivery whenever a chord is involved.
+
+### Read the accessibility tree and act on an element
+
+```bash
+# The tree of a window as an indented outline: one line per element
+gentle-view tree 131072
+
+# The same tree as nested JSON, and limited so a huge app cannot flood the answer
+gentle-view tree 131072 --json
+gentle-view tree 131072 --depth 3 --max-nodes 500
+
+# Every element a selector matches, with its bounds
+gentle-view find 131072 'button[name="Save"]'
+
+# Click the middle of the matched element, or press it through UI Automation
+gentle-view click 131072 --selector 'button[name="Save"]'
+gentle-view invoke 131072 'button[name="Save"]'
+```
+
+`tree` reads the window with **UI Automation**, the same tree a screen reader
+sees. Each line is one element, with the role (control type), the name, the
+automation id, the class name, whether it is enabled, focused or offscreen, its
+value when the element has a Value pattern, and its bounds:
+
+```text
+Window "gentle-view controls manual" class=gentle_view_test_window enabled focused bounds: x=-9 y=-38 width=658 height=527
+  Button "Save" automation_id=1001 class=Button enabled bounds: x=8 y=8 width=88 height=26
+  Button "Cancel" automation_id=1002 class=Button enabled bounds: x=104 y=8 width=88 height=26
+  Edit automation_id=1003 class=Edit enabled value="" bounds: x=8 y=44 width=184 height=24
+  CheckBox "Enable" automation_id=1004 class=Button enabled bounds: x=8 y=76 width=120 height=24
+  TitleBar enabled value="gentle-view controls manual" bounds: x=20 y=-35 width=620 height=35
+    MenuBar "Sistema" automation_id=MenuBar enabled bounds: x=0 y=-29 width=28 height=28
+      MenuItem "Sistema" enabled bounds: x=0 y=-29 width=28 height=28
+    Button "Minimizar" enabled bounds: x=462 y=-37 width=60 height=37
+    Button "Maximizar" enabled bounds: x=522 y=-37 width=59 height=37
+    Button "Cerrar" enabled bounds: x=581 y=-37 width=60 height=37
+```
+
+The title bar is part of the tree too, which is why its bounds are negative: they
+are above the client area, and a click there is rejected as outside it.
+
+`--json` prints the same tree nested in `children`, next to `nodes` and
+`truncated`. **A read that a limit cut off is reported, never silent**: the text
+output ends with `truncated: true (...)` and the JSON says `"truncated": true`,
+so a missing element is never mistaken for an element the app does not expose.
+`--depth` (8 by default) bounds how deep the read goes and `--max-nodes` (2000
+by default) how many elements it keeps; `find`, `click --selector` and `invoke`
+take the same two limits for the search they do.
+
+The bounds are **client-area physical pixels**: the same pixels a `screenshot`
+of that window shows and the coordinates `click` takes, so a node can be clicked
+by its own rectangle even without a selector.
+
+#### Selector grammar
+
+| Selector | Matches |
+|---|---|
+| `button` | every element whose role is `button` |
+| `button[name="Save"]` | every button named `Save` |
+| `[name="Save"]` | any element named `Save` |
+| `[automation_id="1001"]` | any element with that automation id |
+| `window >> button` | every button inside a window element |
+| `window >> pane >> edit` | every edit inside a pane inside a window element |
+
+A role is the control type name of the tree, matched **ignoring case** (`button`
+and `Button` are the same thing). `name` and `automation_id` are matched
+**exactly**, so `[name="save"]` does not match `Save`. A step can carry both
+(`button[name="Save"][automation_id="1001"]`), and `>>` matches only elements
+*inside* the step before it. Only `name` and `automation_id` exist; any other
+attribute is rejected with a message that says so.
+
+`find` prints one line per match and exits non-zero when nothing matches,
+listing what the tree does hold. `click --selector` and `invoke` need exactly one
+match: with several they exit non-zero, list every candidate with its index and
+ask for `--nth <index>`. Without `--selector`, `click` keeps taking a client
+point exactly as before.
+
+`click --selector` sends a **real mouse click at the middle of the element**,
+through the same path as `click x y`: the window is brought to the foreground,
+proven to be there, and the point is proven not to be covered by another window.
+`invoke` instead presses the element through its UI Automation **Invoke
+pattern**, which needs no mouse, no cursor and no foreground window; an element
+that has no Invoke pattern is an error that says to click it instead.
+
+What a tree holds depends on how much the target app annotates, which this tool
+cannot change:
+
+- A **GPUI app built with AccessKit** (zed#56065 added it) exposes its widgets as
+  real elements: roles, names and bounds a selector can drive. Measured on a
+  real GPUI app at zed revision `1d029c5` in
+  [`docs/spikes/windows.md`](docs/spikes/windows.md): the widgets are all there,
+  and `invoke` presses them through their Invoke pattern.
+- A GPUI build **without** AccessKit exposes only what its windowing layer
+  annotates, which may be a single pane: `tree` then prints one line and no
+  selector matches anything. That case is not measured yet.
+- A Win32 or WinUI app exposes its controls and even the title-bar buttons of its
+  window, so a bare `button` matches those too: write a `name` when the role
+  alone matches more than you meant.
+
+## Tests
+
+```bash
+cargo test
+```
+
+The unit, CLI and MCP tests run anywhere: `tests/mcp.rs` starts
+`gentle-view mcp` and speaks the protocol over its standard input and output,
+like an MCP client does. The desktop tests (`tests/desktop.rs`) need an
+interactive Windows desktop: they start `examples/test_window`, a bare Win32
+window, and drive it with the real `gentle-view` binary, through the command
+line and through the MCP tools.
+
+> **They send real keyboard and mouse input to the desktop and take the focus
+> for the window they drive, so do not type or click while they run.**
+
+Every test kills the app it started, even when it fails, every `gentle-view` call
+has a 60 second deadline, and the group runs one test at a time because a desktop
+has one foreground window and one mouse cursor. A headless machine skips the
+group: `cargo test --test cli`, or `cargo test -- --skip desktop_`.
 
 ## Roadmap
 
 Windows, in order:
 
-1. `windows` (list windows), `launch` (start a binary with an isolated config
-   directory and print its window), `focus`, `resize`.
-2. `screenshot`: capture a window to a PNG file with Windows Graphics Capture.
-3. Input: `type` (Unicode text), `key` (shortcuts and chords by virtual key, so
-   a Spanish keyboard layout does not get in the way), `click`, `scroll`, and an
-   experimental focus-free mode that posts messages to the window.
-4. `tree`: read the UI Automation accessibility tree, and click elements by
-   selector instead of by pixel.
+1. Validate on a real GPUI app what only a bare Win32 window has shown so far:
+   input, capture, the experimental `--no-focus` delivery, and how much of the UI
+   its accessibility tree exposes. Done for GPUI at zed revision `1d029c5`, with
+   the results and the gaps in [`docs/spikes/windows.md`](docs/spikes/windows.md);
+   what is still open there is a locked session and a monitor that is off.
 
 After that:
 
-5. MCP server on top of the same core, so an agent gets the commands as tools.
-6. Scenarios and a base-vs-head visual diff for PR review.
-7. Linux (X11) and then macOS, behind the same `Backend` trait.
+2. Scenarios and a base-vs-head visual diff for PR review.
+3. Linux (X11) and then macOS, behind the same `Backend` trait.
 
 ## License
 

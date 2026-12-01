@@ -1,0 +1,21 @@
+[package]
+name = "gpui-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "A tiny unmodified-consumer GPUI app that gentle-view drives from the outside"
+
+# Its own workspace, so this fixture never resolves or builds together with the
+# `gentle-view` crate: `cargo build` in the repository root ignores it, and
+# `cargo build` here builds only the fixture.
+[workspace]
+
+[dependencies]
+# GPUI from zed at the merge commit that brought AccessKit into it
+# (zed PR #56065). An ordinary app consumes GPUI this way, so the fixture is a
+# normal unmodified GPUI binary: no crate, feature flag or patch inside it.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "1d029c5ff5654fb1b1e8caf4462993c8ee13a133" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "1d029c5ff5654fb1b1e8caf4462993c8ee13a133" }
+
+# The build is a GPUI build; a fixture that needs its own release profile would
+# hide what a normal `cargo build` of a GPUI app looks like.

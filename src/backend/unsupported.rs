@@ -4,10 +4,10 @@
 //! panic or a confusing Win32 error, so `gentle-view doctor` stays honest on
 //! Linux and macOS until those backends exist.
 
-use std::path::Path;
-
 use super::{
-    AccessibilityNode, Backend, Error, Image, KeyChord, Result, Size, WindowHandle, WindowInfo,
+    AccessibilityTree, Backend, Capture, CaptureRequest, ClickRequest, DragRequest, Error,
+    InputDelivery, KeyChord, LaunchRequest, LaunchedWindow, Point, Result, ScrollRequest, Size,
+    TreeRequest, WindowGeometry, WindowHandle, WindowInfo,
 };
 
 /// Backend used when no platform backend exists for the current OS.
@@ -27,7 +27,7 @@ impl Backend for UnsupportedBackend {
         unsupported()
     }
 
-    fn launch(&self, _executable: &Path, _args: &[String]) -> Result<WindowInfo> {
+    fn launch(&self, _request: &LaunchRequest) -> Result<LaunchedWindow> {
         unsupported()
     }
 
@@ -35,31 +35,58 @@ impl Backend for UnsupportedBackend {
         unsupported()
     }
 
-    fn resize(&self, _window: WindowHandle, _size: Size) -> Result<()> {
+    fn resize(&self, _window: WindowHandle, _size: Size) -> Result<WindowGeometry> {
         unsupported()
     }
 
-    fn capture(&self, _window: WindowHandle) -> Result<Image> {
+    fn capture(&self, _request: &CaptureRequest) -> Result<Capture> {
         unsupported()
     }
 
-    fn type_text(&self, _window: WindowHandle, _text: &str) -> Result<()> {
+    fn type_text(
+        &self,
+        _window: WindowHandle,
+        _text: &str,
+        _delivery: InputDelivery,
+    ) -> Result<()> {
         unsupported()
     }
 
-    fn press_key(&self, _window: WindowHandle, _chord: KeyChord) -> Result<()> {
+    fn press_key(
+        &self,
+        _window: WindowHandle,
+        _chord: KeyChord,
+        _delivery: InputDelivery,
+    ) -> Result<()> {
         unsupported()
     }
 
-    fn click(&self, _window: WindowHandle, _x: i32, _y: i32) -> Result<()> {
+    fn click(&self, _request: &ClickRequest) -> Result<()> {
         unsupported()
     }
 
-    fn scroll(&self, _window: WindowHandle, _delta_x: i32, _delta_y: i32) -> Result<()> {
+    fn hover(
+        &self,
+        _window: WindowHandle,
+        _position: Point,
+        _delivery: InputDelivery,
+    ) -> Result<()> {
         unsupported()
     }
 
-    fn accessibility_tree(&self, _window: WindowHandle) -> Result<AccessibilityNode> {
+    fn drag(&self, _request: &DragRequest) -> Result<()> {
+        unsupported()
+    }
+
+    fn scroll(&self, _request: &ScrollRequest) -> Result<Point> {
+        unsupported()
+    }
+
+    fn accessibility_tree(&self, _request: &TreeRequest) -> Result<AccessibilityTree> {
+        unsupported()
+    }
+
+    fn invoke_element(&self, _window: WindowHandle, _path: &[usize]) -> Result<()> {
         unsupported()
     }
 }

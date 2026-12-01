@@ -14,6 +14,9 @@ pub struct DoctorReport {
     pub arch: &'static str,
     /// Name of the active OS backend.
     pub backend: &'static str,
+    /// Transport of the MCP server an agent reaches these capabilities with,
+    /// as tools: `gentle-view mcp` speaks it over stdio.
+    pub mcp_server: &'static str,
     /// One entry per capability, in the order `doctor` prints them.
     pub capabilities: Vec<CapabilityReport>,
 }
@@ -30,11 +33,12 @@ pub struct CapabilityReport {
 
 impl DoctorReport {
     /// Detect the platform and ask `backend` what it can do today.
-    pub fn detect(backend: &dyn Backend) -> Self {
+    pub fn detect<B: Backend + ?Sized>(backend: &B) -> Self {
         Self {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             backend: backend.name(),
+            mcp_server: "stdio",
             capabilities: Capability::ALL
                 .into_iter()
                 .map(|capability| CapabilityReport {
@@ -48,8 +52,8 @@ impl DoctorReport {
     /// Plain-text form: platform lines, then one line per capability.
     pub fn render_text(&self) -> String {
         let mut text = format!(
-            "os: {}\narch: {}\nbackend: {}\ncapabilities:\n",
-            self.os, self.arch, self.backend
+            "os: {}\narch: {}\nbackend: {}\nmcp_server: {}\ncapabilities:\n",
+            self.os, self.arch, self.backend, self.mcp_server
         );
         for report in &self.capabilities {
             text.push_str(&format!(
