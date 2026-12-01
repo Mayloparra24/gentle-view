@@ -11,6 +11,8 @@
 //! window survives a run, and every CLI call has a deadline, so a stuck window
 //! cannot hang the suite.
 
+mod common;
+
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -21,7 +23,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use assert_cmd::cargo::CommandCargoExt;
-use serde_json::Value;
+use base64::Engine as _;
+use common::mcp::McpClient;
+use serde_json::{Value, json};
 
 /// Deadline for one `gentle-view` call: a test fails instead of hanging.
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
@@ -282,6 +286,11 @@ impl Captured {
 fn decode_png(path: &Path) -> Captured {
     let data =
         fs::read(path).unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    decode_png_bytes(&data)
+}
+
+/// Decode the bytes of a PNG, whatever encoder wrote it.
+fn decode_png_bytes(data: &[u8]) -> Captured {
     let mut reader = png::Decoder::new(Cursor::new(data))
         .read_info()
         .expect("a screenshot must be a valid PNG");
@@ -1244,4 +1253,143 @@ fn desktop_no_focus_input_reaches_the_window_and_keeps_the_other_foreground() {
         other_handle,
         "input without focus must never take the foreground"
     );
+}
+
+/// Fail unless a tool call answered successfully.
+fn assert_tool_ok(result: &Value, what: &str) {
+    assert_eq!(
+        result["isError"], false,
+        "{what} must succeed, but the tool answered:\n{result}"
+    );
+}
+
+/// Everything a tool result says as text.
+fn tool_text(result: &Value) -> String {
+    result["content"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a tool result carries content, got:\n{result}"))
+        .iter()
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<&str>>()
+        .join("\n")
+}
+
+/// The JSON a tool answered with, when it describes its answer as JSON.
+fn tool_json(result: &Value) -> Value {
+    let text = tool_text(result);
+    serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("the tool must answer with JSON, got:\n{text}\n({error})"))
+}
+
+/// Start the test window through the MCP `launch` tool and return the app plus
+/// the window it opened, so no window outlives the test.
+fn mcp_launch(client: &mut McpClient, title: &str, extra: &[&str]) -> (LaunchedApp, i64) {
+    let example = example_exe();
+    let example = example.to_str().expect("the example path is valid utf-8");
+    let mut args: Vec<&str> = extra.to_vec();
+    args.push(title);
+
+    let launched = client.call_tool(
+        "launch",
+        json!({"program": example, "args": args, "timeout": 30}),
+    );
+    assert_tool_ok(&launched, "launch");
+    let launched = tool_json(&launched);
+    let pid = launched["pid"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("launch must report the pid it started, got:\n{launched}"))
+        as u32;
+    let id = launched["window"]["id"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("launch must report the window it found, got:\n{launched}"));
+    assert!(
+        pid > 0 && id != 0,
+        "launch must report real ids, got:\n{launched}"
+    );
+    (LaunchedApp { pid }, id)
+}
+
+#[test]
+fn desktop_mcp_screenshot_returns_the_client_area_as_an_image() {
+    let _desktop = desktop_guard();
+    let mut client = McpClient::start();
+    let (_app, id) = mcp_launch(&mut client, "gentle-view mcp screenshot test", &[]);
+
+    let resized = client.call_tool("resize", json!({"window_id": id, "size": "640x480"}));
+    assert_tool_ok(&resized, "resize");
+    let geometry = tool_json(&resized);
+    assert_eq!(
+        geometry["client_size"]["width"].as_u64(),
+        Some(640),
+        "resize must set the client width, got:\n{geometry}"
+    );
+    assert_eq!(
+        geometry["client_size"]["height"].as_u64(),
+        Some(480),
+        "resize must set the client height, got:\n{geometry}"
+    );
+
+    let shot = client.call_tool("screenshot", json!({"window_id": id}));
+    assert_tool_ok(&shot, "screenshot");
+    let text = tool_text(&shot);
+    assert!(
+        text.contains(&format!("window_id: {id}"))
+            && text.contains("width: 640")
+            && text.contains("height: 480"),
+        "screenshot must describe the window and the size it captured in the client area, got:\n{text}"
+    );
+
+    let image = shot["content"]
+        .as_array()
+        .expect("a tool result carries content")
+        .iter()
+        .find(|block| block["type"] == "image")
+        .unwrap_or_else(|| panic!("screenshot must return the PNG as an image, got:\n{shot}"));
+    assert_eq!(
+        image["mimeType"], "image/png",
+        "the image is a PNG:\n{shot}"
+    );
+    let data = image["data"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the image carries its PNG data, got:\n{shot}"));
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .expect("the image data is base64");
+    assert!(
+        bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "the image data must be a PNG, got {} bytes instead",
+        bytes.len()
+    );
+
+    let captured = decode_png_bytes(&bytes);
+    assert_eq!(
+        (captured.width, captured.height),
+        (640, 480),
+        "the image must be the client area `resize` set, but it is {}x{}",
+        captured.width,
+        captured.height
+    );
+    captured.assert_painted_regions();
+}
+
+#[test]
+fn desktop_mcp_type_text_reaches_the_window() {
+    let _desktop = desktop_guard();
+    let log = ScratchLog::new();
+    let mut client = McpClient::start();
+    let (_app, id) = mcp_launch(
+        &mut client,
+        "gentle-view mcp type test",
+        &["--log", log.as_arg()],
+    );
+    let typed = "hola ñandú 🚀";
+
+    let result = client.call_tool("type_text", json!({"window_id": id, "text": typed}));
+    assert_tool_ok(&result, "type_text");
+    assert!(
+        tool_text(&result).contains("delivery: focus"),
+        "type_text must report how it delivered the text, got:\n{result}"
+    );
+
+    log.wait_for("the typed text", |log| log.characters() == typed);
 }

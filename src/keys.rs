@@ -10,7 +10,10 @@
 //! character instead: only the keyboard layout of the *target* window knows
 //! which key produces `/`, `,` or `ñ`, so the backend resolves it there.
 
-use crate::backend::{Key, KeyChord, Modifiers};
+use std::thread;
+use std::time::Duration;
+
+use crate::backend::{Backend, InputDelivery, Key, KeyChord, Modifiers, WindowHandle};
 
 /// Named keys, as the user writes them to the virtual-key code Windows uses.
 const NAMED_KEYS: [(&str, u16); 16] = [
@@ -58,6 +61,32 @@ pub fn parse_chords(input: &str) -> Result<Vec<KeyChord>, String> {
         return Err(NO_CHORD.to_string());
     }
     Ok(chords)
+}
+
+/// How long one chord of a sequence waits for the app to process the previous
+/// one before the next arrives.
+const CHORD_GAP: Duration = Duration::from_millis(30);
+
+/// Press every chord of a parsed sequence, in order.
+///
+/// A chord can open a palette or a menu whose own widget takes the following
+/// keys, so each chord gets a moment before the next one arrives. This is what
+/// the `key` command and the MCP `press_keys` tool both do.
+pub fn press_chords<B: Backend + ?Sized>(
+    backend: &B,
+    window: WindowHandle,
+    chords: &[KeyChord],
+    delivery: InputDelivery,
+) -> Result<(), String> {
+    for (index, chord) in chords.iter().enumerate() {
+        backend
+            .press_key(window, *chord, delivery)
+            .map_err(|error| error.to_string())?;
+        if index + 1 < chords.len() {
+            thread::sleep(CHORD_GAP);
+        }
+    }
+    Ok(())
 }
 
 /// Parse one `modifier+...+key` chord.

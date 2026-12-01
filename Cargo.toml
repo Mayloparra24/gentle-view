@@ -11,11 +11,25 @@ keywords = ["gpui", "gui-testing", "screenshot", "automation", "cli"]
 categories = ["command-line-utilities", "development-tools::testing"]
 
 [dependencies]
+# A screenshot travels to an MCP client as base64 image data.
+base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 # The only thing a screenshot is written as; it decodes in the tests too.
 png = "0.18"
+# The official Rust MCP SDK, for `gentle-view mcp`. Its defaults pull chrono in,
+# which nothing here needs.
+rmcp = { version = "3", default-features = false, features = [
+    "macros",
+    "server",
+    "transport-io",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The MCP tools declare their arguments as JSON schemas, the same schemars
+# version rmcp generates the tool list with.
+schemars = "1"
+# The MCP server is async; the backend calls behind each tool stay synchronous.
+tokio = { version = "1", features = ["rt-multi-thread"] }
 
 # Only the Windows backend and the Win32 test window example need it.
 [target.'cfg(windows)'.dependencies]

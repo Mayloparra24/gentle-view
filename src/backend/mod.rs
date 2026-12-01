@@ -468,15 +468,41 @@ pub trait Backend {
 }
 
 /// The backend for the OS this binary runs on.
+///
+/// The server-side work it does — a launch waiting for a window, a capture
+/// waiting for a frame — is synchronous, so the MCP server runs it on its own
+/// thread: the backend only ever has to be `Sync`, which every implementation
+/// is because it holds no mutable state of its own.
 #[cfg(windows)]
-pub fn active() -> Box<dyn Backend> {
+pub fn active() -> Box<dyn Backend + Send + Sync> {
     Box::new(windows::WindowsBackend::new())
 }
 
 /// The backend for the OS this binary runs on.
 #[cfg(not(windows))]
-pub fn active() -> Box<dyn Backend> {
+pub fn active() -> Box<dyn Backend + Send + Sync> {
     Box::new(unsupported::UnsupportedBackend)
+}
+
+/// The windows that match a `pid` and a `title` filter: the windows of `pid`
+/// when it is given, and the windows whose title contains `title`, ignoring
+/// case, when it is. Both filters are optional and independent of each other
+/// and of the OS, so the command line and the MCP server list the same windows.
+pub fn filter_windows(
+    windows: Vec<WindowInfo>,
+    pid: Option<u32>,
+    title: Option<&str>,
+) -> Vec<WindowInfo> {
+    let title = title.map(str::to_lowercase);
+    windows
+        .into_iter()
+        .filter(|window| pid.is_none_or(|pid| window.pid == pid))
+        .filter(|window| {
+            title
+                .as_deref()
+                .is_none_or(|title| window.title.to_lowercase().contains(title))
+        })
+        .collect()
 }
 
 #[cfg(test)]

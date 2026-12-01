@@ -26,6 +26,7 @@ today; everything else is on the [roadmap](#roadmap).
 | `gentle-view key` | Press a key, a shortcut (`ctrl+shift+p`) or a sequence of shortcuts |
 | `gentle-view click` / `hover` / `drag` | Click, move and drag at a client-area pixel, with any mouse button |
 | `gentle-view scroll` | Scroll with the mouse wheel, at the middle of the window or at a pixel |
+| `gentle-view mcp` | Serve the same capabilities as tools over the Model Context Protocol, so an agent drives a window and gets screenshots as images |
 
 The accessibility tree is defined in the code but not implemented yet: `doctor`
 reports it as `not implemented yet` and the backend call returns an error
@@ -144,7 +145,16 @@ on this machine. Follow these steps in order and do not skip any.
    `winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`
    A new shell may be needed before `link.exe` is on `PATH`.
 
-7. If any other step failed, report back with:
+7. Optional, and recommended when the agent is going to review a desktop app:
+   register the MCP server, so the agent drives the app with tools instead of
+   shell commands.
+   - Claude Code: `claude mcp add gentle-view -- gentle-view mcp`
+   - Any other client that keeps its servers in a JSON `mcpServers` block:
+     add `"gentle-view": { "command": "gentle-view", "args": ["mcp"] }`.
+   - Do not install a wrapper, a proxy or a different server for this: the CLI
+     you installed in step 4 serves it with its own `mcp` subcommand.
+
+8. If any other step failed, report back with:
    - the exact command you ran,
    - its exit code,
    - the full error output,
@@ -152,6 +162,80 @@ on this machine. Follow these steps in order and do not skip any.
    Do not retry with a different tool, a fork or a manual `git clone`; report
    the failure instead.
 ```
+
+## Use it from an AI agent (MCP)
+
+`gentle-view mcp` is the same tool as a [Model Context Protocol](https://modelcontextprotocol.io)
+server over stdio: an agent gets the commands as tools, and a screenshot comes
+back as an image it can look at instead of a path it has to open. Asking an
+agent to review the visual changes of a PR means one conversation, not a list of
+shell commands to copy.
+
+Register it once. In Claude Code:
+
+```bash
+claude mcp add gentle-view -- gentle-view mcp
+```
+
+Any other client that keeps its servers in a JSON `mcpServers` block (Cursor and
+most others; a client that uses TOML or a settings screen takes the same command
+and argument) reads this:
+
+```json
+{
+  "mcpServers": {
+    "gentle-view": {
+      "command": "gentle-view",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+The server adds no state of its own: it starts when the client starts it and
+drives whatever window you point it at, so there is nothing else to configure.
+`gentle-view doctor` reports it as `mcp_server: stdio`.
+
+The tools are the commands, with the same arguments and the same window ids:
+
+| Tool | What it does |
+|---|---|
+| `list_windows` | List the visible windows, optionally filtered by `pid` and `title` |
+| `launch` | Start a program, wait for its first window and report it |
+| `focus` | Bring a window to the foreground |
+| `resize` | Set the client area to an exact `size`, for example `1280x720` |
+| `screenshot` | Return the window as a PNG image, with its width, height and window id |
+| `type_text` | Type Unicode text; a newline types Enter |
+| `press_keys` | Press a key, a shortcut or a sequence of shortcuts (`"ctrl+k ctrl+s"`) |
+| `click` | Click a client point, with any button and any number of clicks |
+| `hover` | Move the mouse to a client point |
+| `drag` | Press, move and release between two client points |
+| `scroll` | Scroll with the wheel, at a point or at the middle of the window |
+
+Every coordinate and size is the same physical pixel of a screenshot of the
+window's client area, exactly as in the command line. The input tools also take
+`no_focus` for the post-message delivery described below, and `screenshot` takes
+`frame` for the whole window and `save_path` to also write the PNG where you can
+open it later.
+
+A review of one change, as the agent calls it:
+
+```text
+1. list_windows   {"title": "gentle-shell"}          → the window id, or
+   launch         {"program": "C:\\path\\to\\app.exe"}
+2. resize         {"window_id": 131072, "size": "1280x720"}
+3. screenshot     {"window_id": 131072}              → the image, 1280x720
+4. click          {"window_id": 131072, "x": 420, "y": 180}
+   type_text      {"window_id": 131072, "text": "hola ñandú"}
+5. screenshot     {"window_id": 131072, "save_path": "after.png"}
+```
+
+A tool that fails — a window id that does not exist, a minimized window, a point
+outside the client area, an unknown key — answers with `isError: true` and the
+same message the command line prints. The server keeps running, so the agent
+reads the message and corrects the call instead of losing the connection. Only
+protocol messages travel on stdout; warnings and anything else the server has to
+say go to stderr, as an MCP client expects.
 
 ## Usage
 
@@ -173,6 +257,7 @@ Plain-text `doctor` output looks like this:
 os: windows
 arch: x86_64
 backend: windows
+mcp_server: stdio
 capabilities:
   window listing: implemented
   launch: implemented
@@ -402,9 +487,12 @@ validated on GPUI yet. Prefer the default delivery whenever the focus may move.
 cargo test
 ```
 
-The unit and CLI tests run anywhere. The desktop tests (`tests/desktop.rs`) need
-an interactive Windows desktop: they start `examples/test_window`, a bare Win32
-window, and drive it with the real `gentle-view` binary.
+The unit, CLI and MCP tests run anywhere: `tests/mcp.rs` starts
+`gentle-view mcp` and speaks the protocol over its standard input and output,
+like an MCP client does. The desktop tests (`tests/desktop.rs`) need an
+interactive Windows desktop: they start `examples/test_window`, a bare Win32
+window, and drive it with the real `gentle-view` binary, through the command
+line and through the MCP tools.
 
 > **They send real keyboard and mouse input to the desktop and take the focus
 > for the window they drive, so do not type or click while they run.**
@@ -425,9 +513,8 @@ Windows, in order:
 
 After that:
 
-3. MCP server on top of the same core, so an agent gets the commands as tools.
-4. Scenarios and a base-vs-head visual diff for PR review.
-5. Linux (X11) and then macOS, behind the same `Backend` trait.
+3. Scenarios and a base-vs-head visual diff for PR review.
+4. Linux (X11) and then macOS, behind the same `Backend` trait.
 
 ## License
 

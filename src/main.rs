@@ -3,7 +3,6 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::thread;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -13,7 +12,7 @@ use gentle_view::backend::{
 };
 use gentle_view::doctor::DoctorReport;
 use gentle_view::encode;
-use gentle_view::keys::parse_chords;
+use gentle_view::keys::{parse_chords, press_chords};
 use gentle_view::parse::{parse_size, parse_window_id};
 use serde::Serialize;
 
@@ -33,6 +32,9 @@ struct Cli {
 enum Command {
     /// Report the OS, the active backend and what it can do today.
     Doctor,
+    /// Serve the Model Context Protocol over stdio, so an AI agent drives a
+    /// window with tools instead of commands.
+    Mcp,
     /// List the visible top-level windows.
     Windows {
         /// Only windows owned by this process id.
@@ -241,13 +243,8 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::Windows { pid, title } => {
-            let windows = backend
-                .list_windows()
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .filter(|window| pid.is_none_or(|pid| window.pid == pid))
-                .filter(|window| matches_title(window, title.as_deref()))
-                .collect::<Vec<WindowInfo>>();
+            let windows = backend.list_windows().map_err(|error| error.to_string())?;
+            let windows = backend::filter_windows(windows, pid, title.as_deref());
             if cli.json {
                 print_json(&windows)
             } else {
@@ -255,6 +252,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         }
+        Command::Mcp => gentle_view::mcp::serve(),
         Command::Launch { timeout, program } => {
             let (executable, args) = program
                 .split_first()
@@ -373,17 +371,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let handle = parse_window_id(&id)?;
             let parsed = parse_chords(&chords)?;
             let delivery = delivery.delivery();
-            for (index, chord) in parsed.iter().enumerate() {
-                backend
-                    .press_key(handle, *chord, delivery)
-                    .map_err(|error| error.to_string())?;
-                // A chord can open a palette or a menu whose own widget takes
-                // the following keys, so give the app time to process one chord
-                // before the next one of the sequence arrives.
-                if index + 1 < parsed.len() {
-                    thread::sleep(CHORD_GAP);
-                }
-            }
+            press_chords(backend.as_ref(), handle, &parsed, delivery)?;
             let spoken = chords.split_whitespace().map(str::to_string).collect();
             print_input(
                 &InputOutput::Key {
@@ -510,10 +498,6 @@ fn run(cli: Cli) -> Result<(), String> {
         }
     }
 }
-
-/// How long one chord of a sequence waits for the app to process the previous
-/// one before the next arrives.
-const CHORD_GAP: Duration = Duration::from_millis(30);
 
 /// Print one input command's answer, as JSON or as text.
 fn print_input(output: &InputOutput, json: bool) -> Result<(), String> {
@@ -692,13 +676,6 @@ fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
         .map_err(|error| format!("cannot print the answer as JSON: {error}"))?;
     println!("{json}");
     Ok(())
-}
-
-fn matches_title(window: &WindowInfo, title: Option<&str>) -> bool {
-    match title {
-        None => true,
-        Some(title) => window.title.to_lowercase().contains(&title.to_lowercase()),
-    }
 }
 
 /// One window as a key/value block, the same shape `launch` and `resize` use.
