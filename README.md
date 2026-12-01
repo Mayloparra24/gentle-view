@@ -38,6 +38,12 @@ pane. The tool reads what the app exposes and never asks it to cooperate, so the
 [notes below](#read-the-accessibility-tree-and-act-on-an-element) are worth
 reading before a selector is written.
 
+The spike that measures all of this against a real GPUI app — a window, exact
+sizes, screenshots while covered, typing, shortcuts, `--no-focus`, selectors,
+`invoke` and the accessibility tree — is recorded in
+[`docs/spikes/windows.md`](docs/spikes/windows.md), together with what does not
+work there.
+
 ## Requirements
 
 - Windows 10 (1903 or newer) or Windows 11.
@@ -489,8 +495,11 @@ another window covers, for the same reason.
 (`WM_KEYDOWN`, `WM_KEYUP`, `WM_CHAR`, `WM_MOUSE*`, `WM_MOUSEWHEEL`) straight to
 the window, so the foreground window, the mouse cursor and your own input stay
 where they are. Whether an app reacts depends on how it reads its input —
-keyboard state read with `GetKeyState` does not move, for example — and it is not
-validated on GPUI yet. Prefer the default delivery whenever the focus may move.
+keyboard state read with `GetKeyState` does not move, for example. Measured on a
+real GPUI app (see [`docs/spikes/windows.md`](docs/spikes/windows.md)): `type`
+and mouse clicks arrive, and **a shortcut does not** — GPUI reads the modifiers
+with `GetKeyState`, so `ctrl+s` posted this way leaks an `s` into the app instead
+of firing the binding. Prefer the default delivery whenever a chord is involved.
 
 ### Read the accessibility tree and act on an element
 
@@ -579,11 +588,13 @@ What a tree holds depends on how much the target app annotates, which this tool
 cannot change:
 
 - A **GPUI app built with AccessKit** (zed#56065 added it) exposes its widgets as
-  real elements: roles, names and bounds a selector can drive.
+  real elements: roles, names and bounds a selector can drive. Measured on a
+  real GPUI app at zed revision `1d029c5` in
+  [`docs/spikes/windows.md`](docs/spikes/windows.md): the widgets are all there,
+  and `invoke` presses them through their Invoke pattern.
 - A GPUI build **without** AccessKit exposes only what its windowing layer
   annotates, which may be a single pane: `tree` then prints one line and no
-  selector matches anything. This is measured on real GPUI apps later in the
-  roadmap, not assumed here.
+  selector matches anything. That case is not measured yet.
 - A Win32 or WinUI app exposes its controls and even the title-bar buttons of its
   window, so a bare `button` matches those too: write a `name` when the role
   alone matches more than you meant.
@@ -615,8 +626,9 @@ Windows, in order:
 
 1. Validate on a real GPUI app what only a bare Win32 window has shown so far:
    input, capture, the experimental `--no-focus` delivery, and how much of the UI
-   its accessibility tree exposes. A GPUI build with AccessKit should expose its
-   widgets; a build without it exposes what its windowing layer annotates.
+   its accessibility tree exposes. Done for GPUI at zed revision `1d029c5`, with
+   the results and the gaps in [`docs/spikes/windows.md`](docs/spikes/windows.md);
+   what is still open there is a locked session and a monitor that is off.
 
 After that:
 

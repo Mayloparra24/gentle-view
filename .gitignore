@@ -1,5 +1,7 @@
 # Build output
 /target
+# The GPUI fixture is its own Cargo workspace, so its build directory is its own
+/fixtures/gpui-fixture/target
 
 # Local-only working files (not part of the package)
 .atl/
