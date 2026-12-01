@@ -1,0 +1,14 @@
+# Build output
+/target
+
+# Local-only working files (not part of the package)
+.atl/
+odd/
+.codegraph/
+
+# Editor and OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
