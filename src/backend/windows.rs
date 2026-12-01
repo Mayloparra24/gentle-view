@@ -1,6 +1,6 @@
-//! Windows backend: window enumeration, launching, focus and resizing today.
-//! Windows Graphics Capture (T3), input (T4) and UI Automation (T5) land here
-//! later and still return [`Error::NotImplemented`], never a panic.
+//! Windows backend: window enumeration, launching, focus, resizing and
+//! capture today. Input (T4) and UI Automation (T5) land here later and still
+//! return [`Error::NotImplemented`], never a panic.
 //!
 //! Every number here is a physical pixel: `gentle-view` marks its process
 //! per-monitor DPI aware (v2) at start (see [`crate::dpi`]), so a window on a
@@ -12,10 +12,24 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
+use windows::Graphics::DirectX::Direct3D11::{IDirect3DDevice, IDirect3DSurface};
+use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HWND, LPARAM, RECT, SetHandleInformation, TRUE,
+    CloseHandle, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HMODULE, HWND, LPARAM, POINT, RECT,
+    SetHandleInformation, TRUE,
 };
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
@@ -26,17 +40,23 @@ use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClientRect, GetForegroundWindow, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow,
     SetWindowPos, ShowWindow,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, Interface, PWSTR};
 
 use super::{
-    AccessibilityNode, Backend, Capability, CapabilityStatus, Error, Image, KeyChord,
-    LaunchRequest, LaunchedWindow, Rect, Result, Size, WindowGeometry, WindowHandle, WindowInfo,
+    AccessibilityNode, Backend, Capability, CapabilityStatus, Capture, CaptureArea, CaptureRequest,
+    Error, Image, KeyChord, LaunchRequest, LaunchedWindow, Rect, Result, Size, WindowGeometry,
+    WindowHandle, WindowInfo,
 };
 
 /// How long to wait between two looks for a window while `launch` waits.
@@ -51,6 +71,14 @@ const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// How often `resize` may correct the outer size before it gives up.
 const RESIZE_ATTEMPTS: usize = 4;
+
+/// How long `capture` waits between two looks for a frame.
+const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// How long `capture` keeps collecting frames before it returns the newest one.
+/// The first frame of a window can arrive before the window is painted, so a
+/// capture is the last frame of this short window, not only the first one.
+const CAPTURE_SETTLE: Duration = Duration::from_millis(150);
 
 /// Win32 implementation of [`Backend`].
 #[derive(Debug, Default, Clone, Copy)]
@@ -70,12 +98,11 @@ impl Backend for WindowsBackend {
 
     fn capability_status(&self, capability: Capability) -> CapabilityStatus {
         match capability {
-            Capability::WindowListing | Capability::Launch | Capability::WindowControl => {
-                CapabilityStatus::Implemented
-            }
-            Capability::Capture | Capability::Input | Capability::Accessibility => {
-                CapabilityStatus::NotImplementedYet
-            }
+            Capability::WindowListing
+            | Capability::Launch
+            | Capability::WindowControl
+            | Capability::Capture => CapabilityStatus::Implemented,
+            Capability::Input | Capability::Accessibility => CapabilityStatus::NotImplementedYet,
         }
     }
 
@@ -244,8 +271,32 @@ impl Backend for WindowsBackend {
         }
     }
 
-    fn capture(&self, _window: WindowHandle) -> Result<Image> {
-        not_implemented("capturing a window")
+    fn capture(&self, request: &CaptureRequest) -> Result<Capture> {
+        let hwnd = to_hwnd(request.window);
+        let handle = request.window.0;
+        // SAFETY: both calls only query the handle.
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return Err(Error::Failed(format!(
+                    "window {handle} does not exist (find the ids with `gentle-view windows`)"
+                )));
+            }
+            if IsIconic(hwnd).as_bool() {
+                return Err(Error::Failed(format!(
+                    "window {handle} is minimized: a minimized window has nothing to draw, so \
+                     Windows Graphics Capture would return an empty image: restore it with \
+                     `gentle-view focus {handle}`"
+                )));
+            }
+        }
+
+        let mut warnings = Vec::new();
+        let whole = capture_window(hwnd, handle, request.timeout, &mut warnings)?;
+        let image = match request.area {
+            CaptureArea::Frame => whole,
+            CaptureArea::Client => client_area(hwnd, handle, whole)?,
+        };
+        Ok(Capture { image, warnings })
     }
 
     fn type_text(&self, _window: WindowHandle, _text: &str) -> Result<()> {
@@ -508,6 +559,259 @@ fn geometry_of(hwnd: HWND) -> Result<WindowGeometry> {
     }
 }
 
+/// The window as Windows Graphics Capture composes it, frame included.
+///
+/// WGC hands back the window content whether or not another window covers it,
+/// which is exactly why `gentle-view` uses it here.
+fn capture_window(
+    hwnd: HWND,
+    handle: i64,
+    timeout: Duration,
+    warnings: &mut Vec<String>,
+) -> Result<Image> {
+    // SAFETY: every call below works on the handle and the Direct3D device
+    // created here, and nothing outlives this function except owned COM
+    // pointers, which release their references when they drop.
+    unsafe {
+        // WinRT needs an apartment on this thread. The CLI already initialized
+        // COM for its own calls, so a failure here (including "changed mode")
+        // is not a reason to stop.
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+
+        let (device, context) = create_d3d_device(handle)?;
+        let dxgi_device: IDXGIDevice = device.cast().map_err(|error| failed(handle, error))?;
+        // The window interop hangs off the `GraphicsCaptureItem` activation
+        // factory, not off the DXGI factory.
+        let interop: IGraphicsCaptureItemInterop =
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                .map_err(|error| failed(handle, error))?;
+        let item: GraphicsCaptureItem = interop
+            .CreateForWindow(hwnd)
+            .map_err(|error| failed(handle, error))?;
+
+        let size = item.Size().map_err(|error| failed(handle, error))?;
+        if size.Width <= 0 || size.Height <= 0 {
+            return Err(Error::Failed(format!(
+                "window {handle} has no drawable area ({}x{}), so there is nothing to capture",
+                size.Width, size.Height
+            )));
+        }
+
+        let render_device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
+            .and_then(|device| device.cast())
+            .map_err(|error| failed(handle, error))?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &render_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            size,
+        )
+        .map_err(|error| failed(handle, error))?;
+        let session = pool
+            .CreateCaptureSession(&item)
+            .map_err(|error| failed(handle, error))?;
+
+        // Both are best effort: Windows only lets an app hide the cursor and
+        // the yellow capture border when it holds the matching capability, so a
+        // refusal is reported with the screenshot instead of failing it.
+        if let Err(error) = session.SetIsCursorCaptureEnabled(false) {
+            warnings.push(format!(
+                "Windows kept the mouse cursor in the capture ({error})"
+            ));
+        }
+        if let Err(error) = session.SetIsBorderRequired(false) {
+            warnings.push(format!(
+                "Windows kept the yellow capture border around the window ({error})"
+            ));
+        }
+        session
+            .StartCapture()
+            .map_err(|error| failed(handle, error))?;
+
+        let started = Instant::now();
+        let deadline = started + timeout;
+        let settle = started + CAPTURE_SETTLE;
+        let mut newest = None;
+        loop {
+            if let Ok(frame) = pool.TryGetNextFrame() {
+                let surface = frame.Surface().map_err(|error| failed(handle, error))?;
+                newest = Some(read_surface(&device, &context, &surface, handle)?);
+                let _ = frame.Close();
+            }
+            let now = Instant::now();
+            if now >= deadline || (now >= settle && newest.is_some()) {
+                break;
+            }
+            thread::sleep(CAPTURE_POLL_INTERVAL);
+        }
+        newest.ok_or_else(|| {
+            Error::Failed(format!(
+                "window {handle} produced no frame within {}s: Windows Graphics Capture only \
+                 draws a window while it is on screen (bring it up with `gentle-view focus {handle}`)",
+                timeout.as_secs()
+            ))
+        })
+    }
+}
+
+/// A Direct3D 11 device and its immediate context. BGRA support is what lets
+/// Windows hand a frame over without a conversion shader.
+///
+/// # Safety
+///
+/// Calls into the graphics stack; the returned device keeps its own references.
+unsafe fn create_d3d_device(handle: i64) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let mut device = None;
+    let mut context = None;
+    // SAFETY: the two out-parameters point at locals that outlive the call.
+    unsafe {
+        D3D11CreateDevice(
+            None::<&IDXGIAdapter>,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+    }
+    .map_err(|error| failed(handle, error))?;
+    match (device, context) {
+        (Some(device), Some(context)) => Ok((device, context)),
+        _ => Err(Error::Failed(format!(
+            "cannot capture window {handle}: Direct3D returned no device"
+        ))),
+    }
+}
+
+/// Copy one capture frame into RGBA pixels through a staging texture, the only
+/// texture kind Windows lets the CPU read.
+///
+/// # Safety
+///
+/// `device` and `context` must belong to the same Direct3D device, and
+/// `surface` must be a frame of that device.
+unsafe fn read_surface(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    surface: &IDirect3DSurface,
+    handle: i64,
+) -> Result<Image> {
+    // SAFETY: the surface comes from a frame of this device, and the buffer read
+    // below is bounded by the row pitch and height Windows reports.
+    unsafe {
+        let access: IDirect3DDxgiInterfaceAccess =
+            surface.cast().map_err(|error| failed(handle, error))?;
+        let texture: ID3D11Texture2D = access
+            .GetInterface()
+            .map_err(|error| failed(handle, error))?;
+
+        let mut source = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut source);
+        // Same pixels, but readable from the CPU and on a single mip level, so
+        // one map call hands over the whole image.
+        // A staging texture is private to this process: the shared-resource
+        // flags of a capture frame are invalid on it.
+        let staging_description = D3D11_TEXTURE2D_DESC {
+            MipLevels: 1,
+            ArraySize: 1,
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..source
+        };
+        let mut staging = None;
+        device
+            .CreateTexture2D(&staging_description, None, Some(&mut staging))
+            .map_err(|error| failed(handle, error))?;
+        let staging = staging.ok_or_else(|| {
+            Error::Failed(format!(
+                "cannot capture window {handle}: Direct3D returned no staging texture"
+            ))
+        })?;
+
+        context.CopyResource(&staging, &texture);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|error| failed(handle, error))?;
+        let pitch = mapped.RowPitch as usize;
+        let rows =
+            std::slice::from_raw_parts(mapped.pData as *const u8, pitch * source.Height as usize);
+        let image = Image::from_bgra_rows(rows, pitch, source.Width, source.Height);
+        context.Unmap(&staging, 0);
+
+        image.ok_or_else(|| {
+            Error::Failed(format!(
+                "cannot capture window {handle}: the frame is {}x{} with a {pitch} byte row",
+                source.Width, source.Height
+            ))
+        })
+    }
+}
+
+/// Cut the client area out of the whole-window capture.
+///
+/// GPUI apps draw their own title bar inside the client area, so the captured
+/// client area is what a reviewer compares; `--frame` keeps the whole window.
+fn client_area(hwnd: HWND, handle: i64, whole: Image) -> Result<Image> {
+    let geometry = geometry_of(hwnd)?;
+    let client = geometry.client_size;
+    if client.width == 0 || client.height == 0 {
+        return Err(Error::Failed(format!(
+            "window {handle} has an empty client area ({}x{}): nothing to capture",
+            client.width, client.height
+        )));
+    }
+    // Some Windows versions already hand back the client area alone.
+    if whole.width == client.width && whole.height == client.height {
+        return Ok(whole);
+    }
+    let mut origin = POINT::default();
+    // SAFETY: `hwnd` was validated by `geometry_of` above.
+    unsafe { ClientToScreen(hwnd, &mut origin) }
+        .ok()
+        .map_err(|error| failed(handle, error))?;
+    // The capture starts where the compositor draws the window, which is the
+    // extended frame DWM reports, not the outer rect `GetWindowRect` gives (that
+    // one includes borders the user cannot see).
+    let (left, top) = composited_origin(hwnd, geometry.bounds);
+    Ok(whole.crop(Rect {
+        x: origin.x - left,
+        y: origin.y - top,
+        width: client.width,
+        height: client.height,
+    }))
+}
+
+/// Top-left corner of the window as the compositor draws it, in screen
+/// coordinates; `outer` is the fallback when DWM is not running.
+fn composited_origin(hwnd: HWND, outer: Rect) -> (i32, i32) {
+    let mut frame = RECT::default();
+    // SAFETY: the attribute is a `RECT` and `frame` is large enough for it.
+    let queried = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut frame).cast::<c_void>(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    if queried.is_ok() {
+        (frame.left, frame.top)
+    } else {
+        (outer.x, outer.y)
+    }
+}
+
+/// The error `capture` reports for a failure inside the graphics stack.
+fn failed(handle: i64, error: impl std::fmt::Display) -> Error {
+    Error::Failed(format!("cannot capture window {handle}: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,6 +826,7 @@ mod tests {
             Capability::WindowListing,
             Capability::Launch,
             Capability::WindowControl,
+            Capability::Capture,
         ] {
             assert_eq!(
                 backend.capability_status(capability),
@@ -529,11 +834,7 @@ mod tests {
                 "{capability:?} must be reported as implemented"
             );
         }
-        for capability in [
-            Capability::Capture,
-            Capability::Input,
-            Capability::Accessibility,
-        ] {
+        for capability in [Capability::Input, Capability::Accessibility] {
             assert_eq!(
                 backend.capability_status(capability),
                 CapabilityStatus::NotImplementedYet,
@@ -552,7 +853,6 @@ mod tests {
         };
 
         let errors = [
-            backend.capture(window).err(),
             backend.type_text(window, "hola").err(),
             backend.press_key(window, chord).err(),
             backend.click(window, 10, 20).err(),
@@ -571,6 +871,26 @@ mod tests {
                 "the error must say it is not implemented, got: {error}"
             );
         }
+    }
+
+    #[test]
+    fn capture_of_a_window_that_does_not_exist_is_an_error_not_a_panic() {
+        let backend = WindowsBackend::new();
+
+        let error = backend
+            .capture(&CaptureRequest {
+                window: WindowHandle(1),
+                area: CaptureArea::Client,
+                timeout: Duration::from_secs(1),
+            })
+            .expect_err("window 1 does not exist on a test desktop");
+
+        assert_eq!(
+            error,
+            Error::Failed(
+                "window 1 does not exist (find the ids with `gentle-view windows`)".to_string()
+            )
+        );
     }
 
     #[test]

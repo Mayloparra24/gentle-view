@@ -179,13 +179,13 @@ fn doctor_reports_window_commands_as_implemented_and_the_rest_as_not_implemented
     );
 
     let text = stdout(&output);
-    for capability in ["window listing", "launch", "focus/resize"] {
+    for capability in ["window listing", "launch", "focus/resize", "capture"] {
         assert!(
             text.contains(&format!("  {capability}: implemented")),
             "doctor must report {capability} as implemented, got:\n{text}"
         );
     }
-    for capability in ["capture", "input", "accessibility"] {
+    for capability in ["input", "accessibility"] {
         assert!(
             text.contains(&format!("  {capability}: not implemented yet")),
             "doctor must keep {capability} as not implemented yet, got:\n{text}"
@@ -221,10 +221,10 @@ fn doctor_json_reports_the_status_of_every_capability() {
             .to_string()
     };
 
-    for name in ["window_listing", "launch", "window_control"] {
+    for name in ["window_listing", "launch", "window_control", "capture"] {
         assert_eq!(status(name), "implemented", "{name} must be implemented");
     }
-    for name in ["capture", "input", "accessibility"] {
+    for name in ["input", "accessibility"] {
         assert_eq!(
             status(name),
             "not_implemented_yet",
@@ -245,7 +245,7 @@ fn help_lists_every_window_command() {
     );
 
     let text = stdout(&output);
-    for command in ["windows", "launch", "focus", "resize"] {
+    for command in ["windows", "launch", "focus", "resize", "screenshot"] {
         assert!(
             text.contains(command),
             "--help must document the {command} command, got:\n{text}"
@@ -300,6 +300,35 @@ fn launch_reports_a_program_it_cannot_start() {
     assert!(
         stderr(&output).contains("cannot start no-such-program-4f1d.exe"),
         "launch must say which program it could not start, got stderr:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn screenshot_rejects_a_window_id_that_is_not_a_number() {
+    let output = run(&["screenshot", "abc"]);
+
+    assert!(!output.status.success(), "an invalid window id must fail");
+    assert!(
+        stderr(&output).contains("expected the decimal window id"),
+        "screenshot must explain which id it accepts, got stderr:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn screenshot_reports_a_window_id_that_does_not_exist() {
+    let output = run(&["screenshot", "12"]);
+
+    assert!(
+        !output.status.success(),
+        "screenshot of a window that does not exist must fail, but it exited with {} and printed:\n{}",
+        output.status,
+        stdout(&output)
+    );
+    assert!(
+        stderr(&output).contains("window 12 does not exist"),
+        "screenshot must say which window it could not capture, got stderr:\n{}",
         stderr(&output)
     );
 }

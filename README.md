@@ -21,10 +21,11 @@ today; everything else is on the [roadmap](#roadmap).
 | `gentle-view launch` | Start a program and print the first window it opens |
 | `gentle-view focus` | Bring a window to the foreground |
 | `gentle-view resize` | Set the client area of a window to an exact size |
+| `gentle-view screenshot` | Capture a window as a PNG file with Windows Graphics Capture |
 
-Screenshots, typing, clicks and the accessibility tree are defined in the code but
-not implemented yet: `doctor` reports them as `not implemented yet` and those
-backend calls return an error instead of pretending to work.
+Typing, clicks and the accessibility tree are defined in the code but not
+implemented yet: `doctor` reports them as `not implemented yet` and those backend
+calls return an error instead of pretending to work.
 
 ## Requirements
 
@@ -129,9 +130,9 @@ on this machine. Follow these steps in order and do not skip any.
    - Run: `gentle-view doctor --json`
      Expected: one JSON object with the keys `os`, `arch`, `backend` and
      `capabilities`. On Windows, `os` is "windows" and `backend` is "windows".
-     Every other capability reports "not_implemented_yet"; that is expected for
-     this early version and is not an install failure. `window_listing`,
-     `launch` and `window_control` report "implemented".
+     `window_listing`, `launch`, `window_control` and `capture` report
+     "implemented". `input` and `accessibility` report "not_implemented_yet";
+     that is expected for this early version and is not an install failure.
 
 6. If step 4 failed because the linker is missing (`link.exe not found` or any
    other linker error), install the Visual Studio C++ build tools, open a NEW
@@ -172,7 +173,7 @@ capabilities:
   window listing: implemented
   launch: implemented
   focus/resize: implemented
-  capture: not implemented yet
+  capture: implemented
   input: not implemented yet
   accessibility: not implemented yet
 ```
@@ -265,22 +266,65 @@ The window manager can refuse a size (a window larger than the screen, or one
 with a fixed size); `resize` then exits non-zero and reports the client size the
 window actually kept, so a later screenshot is never silently the wrong size.
 
+### Capture a screenshot
+
+```bash
+gentle-view screenshot 131072                  # a PNG in the temporary directory
+gentle-view screenshot 131072 -o shot.png      # a PNG at a path you choose
+gentle-view screenshot 131072 --frame          # the whole window, title bar included
+gentle-view screenshot 131072 --json           # path, width, height, window_id, frame
+```
+
+`screenshot` asks Windows Graphics Capture for the window, which is what makes it
+work **while the window is behind other windows**: an agent can drive an app
+without bringing it to the front and taking the focus from what you are doing.
+The capture stays in memory as pixels and is written as one PNG, so the same
+capture feeds the MCP server later. Text output is the file and its size:
+
+```text
+path: C:\Users\you\AppData\Local\Temp\gentle-view-screenshot-8123-1734567890123-0.png
+width: 800
+height: 600
+```
+
+Without `-o` the file gets a unique name in the system temporary directory, and
+the path is printed so you can open or attach it.
+
+By default the picture is the **client area** only: the part the app draws
+itself, which for a GPUI app includes its own title bar. That is the area
+`resize` controls, so `gentle-view resize 131072 800x600` followed by
+`screenshot` gives an 800x600 PNG — a size a base-vs-head comparison can diff.
+`--frame` keeps the whole window as Windows composes it, title bar and borders
+included. `--timeout` (10 seconds by default) bounds the wait for a frame.
+
+What does not work, and why:
+
+- **A minimized window cannot be captured.** Windows Graphics Capture only draws
+  a window while it is on screen, so `screenshot` exits non-zero and tells you to
+  bring the window back with `gentle-view focus <id>`, instead of writing a black
+  image.
+- **The mouse cursor and the yellow capture border** are turned off where Windows
+  allows it, and hiding them needs a capability an unpackaged program may not
+  hold. When Windows refuses, the PNG is still written and the refusal is
+  reported on stderr (and in a `warnings` array of `--json`).
+- **Older Windows 10 builds** (before version 2004) always keep the yellow
+  border; there is no way to hide it there.
+
 ## Roadmap
 
 Windows, in order:
 
-1. `screenshot`: capture a window to a PNG file with Windows Graphics Capture.
-2. Input: `type` (Unicode text), `key` (shortcuts and chords by virtual key, so
+1. Input: `type` (Unicode text), `key` (shortcuts and chords by virtual key, so
    a Spanish keyboard layout does not get in the way), `click`, `scroll`, and an
    experimental focus-free mode that posts messages to the window.
-3. `tree`: read the UI Automation accessibility tree, and click elements by
+2. `tree`: read the UI Automation accessibility tree, and click elements by
    selector instead of by pixel.
 
 After that:
 
-4. MCP server on top of the same core, so an agent gets the commands as tools.
-5. Scenarios and a base-vs-head visual diff for PR review.
-6. Linux (X11) and then macOS, behind the same `Backend` trait.
+3. MCP server on top of the same core, so an agent gets the commands as tools.
+4. Scenarios and a base-vs-head visual diff for PR review.
+5. Linux (X11) and then macOS, behind the same `Backend` trait.
 
 ## License
 

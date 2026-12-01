@@ -108,6 +108,85 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
+impl Image {
+    /// An image of `width` x `height` transparent black pixels; use it as the
+    /// canvas of a capture or a crop of one.
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            rgba: vec![0; (width as usize * height as usize) * 4],
+        }
+    }
+
+    /// Build an image of size `width` x `height` from RGB rows of `pitch`
+    /// bytes, storing them as RGBA. A short `rows` buffer is rejected.
+    pub fn from_bgra_rows(rows: &[u8], pitch: usize, width: u32, height: u32) -> Option<Self> {
+        let row_bytes = width as usize * 4;
+        if pitch < row_bytes || rows.len() < pitch.saturating_mul(height as usize) {
+            return None;
+        }
+        let mut image = Self::new(width, height);
+        for y in 0..height as usize {
+            let start = y * pitch;
+            let source = &rows[start..start + row_bytes];
+            let target = &mut image.rgba[y * row_bytes..(y + 1) * row_bytes];
+            let (target, _) = target.as_chunks_mut::<4>();
+            let (source, _) = source.as_chunks::<4>();
+            // Windows composes BGRA; everyone else reads RGBA.
+            for (target, source) in target.iter_mut().zip(source) {
+                *target = [source[2], source[1], source[0], source[3]];
+            }
+        }
+        Some(image)
+    }
+
+    /// The part of this image inside `area`, clipped to what the image holds.
+    pub fn crop(&self, area: Rect) -> Self {
+        let left = (area.x.max(0) as u32).min(self.width);
+        let top = (area.y.max(0) as u32).min(self.height);
+        let width = area.width.min(self.width - left);
+        let height = area.height.min(self.height - top);
+        let mut cropped = Self::new(width, height);
+        for y in 0..height as usize {
+            let from = ((top as usize + y) * self.width as usize + left as usize) * 4;
+            let to = y * width as usize * 4;
+            cropped.rgba[to..to + width as usize * 4]
+                .copy_from_slice(&self.rgba[from..from + width as usize * 4]);
+        }
+        cropped
+    }
+}
+
+/// Which part of a window [`Backend::capture`] returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureArea {
+    /// Only the client area, without the title bar and borders (the default).
+    Client,
+    /// The whole window as the OS composes it, frame included.
+    Frame,
+}
+
+/// What [`Backend::capture`] should capture and how long it may wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureRequest {
+    /// Window to capture.
+    pub window: WindowHandle,
+    /// Part of the window to return.
+    pub area: CaptureArea,
+    /// How long to wait for the window to produce a frame before giving up.
+    pub timeout: Duration,
+}
+
+/// One capture: the pixels plus whatever the OS refused to turn off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capture {
+    pub image: Image,
+    /// Problems that did not stop the capture, for example a capture border
+    /// Windows only lets certain apps hide. Report them, never fail on them.
+    pub warnings: Vec<String>,
+}
+
 /// One node of the accessibility tree the target app exposes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessibilityNode {
@@ -251,8 +330,10 @@ pub trait Backend {
     /// geometry it ended up with.
     fn resize(&self, window: WindowHandle, size: Size) -> Result<WindowGeometry>;
 
-    /// Capture a window as an image.
-    fn capture(&self, window: WindowHandle) -> Result<Image>;
+    /// Capture a window and return its pixels. The pixels stay in memory:
+    /// writing them somewhere (a PNG file, an MCP image result) is the job of
+    /// the caller, which is how the future MCP server reuses this call.
+    fn capture(&self, request: &CaptureRequest) -> Result<Capture>;
 
     /// Type Unicode text into a window.
     fn type_text(&self, window: WindowHandle, text: &str) -> Result<()>;
@@ -280,4 +361,88 @@ pub fn active() -> Box<dyn Backend> {
 #[cfg(not(windows))]
 pub fn active() -> Box<dyn Backend> {
     Box::new(unsupported::UnsupportedBackend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bgra_rows_become_rgba_pixels() {
+        // Two rows of two pixels with a padded row pitch, as Windows hands a
+        // frame over: blue, green, red, alpha per pixel.
+        #[rustfmt::skip]
+        let rows = [
+            10, 20, 30, 40,  50, 60, 70, 80,  0, 0, 0, 0,
+            90, 100, 110, 120,  130, 140, 150, 160,  0, 0, 0, 0,
+        ];
+
+        let image = Image::from_bgra_rows(&rows, 12, 2, 2).expect("a full buffer is accepted");
+
+        let rgb = |x: usize, y: usize| -> (u8, u8, u8) {
+            let offset = (y * image.width as usize + x) * 4;
+            (
+                image.rgba[offset],
+                image.rgba[offset + 1],
+                image.rgba[offset + 2],
+            )
+        };
+        assert_eq!((image.width, image.height), (2, 2));
+        assert_eq!(rgb(0, 0), (30, 20, 10));
+        assert_eq!(rgb(1, 0), (70, 60, 50));
+        assert_eq!(rgb(0, 1), (110, 100, 90));
+        assert_eq!(rgb(1, 1), (150, 140, 130));
+        assert_eq!(image.rgba[3], 40, "the alpha channel is kept");
+        assert_eq!(image.rgba.len(), 2 * 2 * 4, "no padding reaches the image");
+    }
+
+    #[test]
+    fn bgra_rows_that_are_too_short_are_rejected() {
+        assert_eq!(Image::from_bgra_rows(&[0; 7], 8, 2, 1), None);
+        assert_eq!(Image::from_bgra_rows(&[0; 8], 8, 2, 2), None);
+    }
+
+    #[test]
+    fn crop_returns_the_requested_area_and_clips_it_to_the_image() {
+        let mut image = Image::new(4, 3);
+        for y in 0..3 {
+            for x in 0..4 {
+                image.rgba[((y * 4 + x) * 4) as usize] = (x + 10 * y) as u8;
+            }
+        }
+
+        let area = image.crop(Rect {
+            x: 1,
+            y: 1,
+            width: 2,
+            height: 2,
+        });
+        let left_column = |cropped: &Image| -> Vec<u8> {
+            (0..cropped.width * cropped.height)
+                .map(|pixel| cropped.rgba[(pixel * 4) as usize])
+                .collect()
+        };
+        assert_eq!((area.width, area.height), (2, 2));
+        assert_eq!(left_column(&area), [11, 12, 21, 22]);
+
+        let clipped = image.crop(Rect {
+            x: 3,
+            y: 2,
+            width: 10,
+            height: 10,
+        });
+        assert_eq!(
+            (clipped.width, clipped.height),
+            (1, 1),
+            "an area larger than the image is clipped, never out of bounds"
+        );
+
+        let outside = image.crop(Rect {
+            x: 9,
+            y: 9,
+            width: 2,
+            height: 2,
+        });
+        assert_eq!((outside.width, outside.height), (0, 0));
+    }
 }

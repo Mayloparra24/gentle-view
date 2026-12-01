@@ -1,12 +1,16 @@
 //! `gentle-view` command line: parse the arguments, ask the active OS backend
 //! and print the answer for humans or, with `--json`, for agents.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use gentle_view::backend::{self, LaunchRequest, Rect, WindowGeometry, WindowInfo};
+use gentle_view::backend::{
+    self, CaptureArea, CaptureRequest, LaunchRequest, Rect, WindowGeometry, WindowInfo,
+};
 use gentle_view::doctor::DoctorReport;
+use gentle_view::encode;
 use gentle_view::parse::{parse_size, parse_window_id};
 use serde::Serialize;
 
@@ -61,6 +65,20 @@ enum Command {
         id: String,
         /// Client size as <width>x<height>, for example 1280x720.
         size: String,
+    },
+    /// Capture a window as a PNG file.
+    Screenshot {
+        /// Window id, from `gentle-view windows`.
+        id: String,
+        /// Write the PNG here instead of a unique file in the temporary directory.
+        #[arg(short = 'o', long = "output", value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Capture the whole window, title bar and borders included.
+        #[arg(long)]
+        frame: bool,
+        /// Seconds to wait for a frame before giving up.
+        #[arg(long, default_value_t = 10, value_name = "SECONDS")]
+        timeout: u64,
     },
 }
 
@@ -155,7 +173,85 @@ fn run(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         }
+        Command::Screenshot {
+            id,
+            output,
+            frame,
+            timeout,
+        } => {
+            let handle = parse_window_id(&id)?;
+            let capture = backend
+                .capture(&CaptureRequest {
+                    window: handle,
+                    area: if frame {
+                        CaptureArea::Frame
+                    } else {
+                        CaptureArea::Client
+                    },
+                    timeout: Duration::from_secs(timeout),
+                })
+                .map_err(|error| error.to_string())?;
+            // Windows can refuse to hide the cursor or the capture border; that
+            // is worth saying out loud, but it never fails the screenshot.
+            for warning in &capture.warnings {
+                eprintln!("gentle-view: warning: {warning}");
+            }
+
+            let path = output.unwrap_or_else(temporary_png_path);
+            let bytes = encode::png(&capture.image)?;
+            std::fs::write(&path, &bytes)
+                .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+
+            let written = ScreenshotOutput {
+                path: path.display().to_string(),
+                width: capture.image.width,
+                height: capture.image.height,
+                window_id: handle.0,
+                frame,
+                warnings: capture.warnings,
+            };
+            if cli.json {
+                print_json(&written)
+            } else {
+                println!(
+                    "path: {}\nwidth: {}\nheight: {}",
+                    written.path, written.width, written.height
+                );
+                Ok(())
+            }
+        }
     }
+}
+
+/// `screenshot --json` output.
+#[derive(Debug, Serialize)]
+struct ScreenshotOutput {
+    /// File that now holds the PNG.
+    path: String,
+    /// Width of the captured pixels.
+    width: u32,
+    /// Height of the captured pixels.
+    height: u32,
+    /// Window the pixels belong to.
+    window_id: i64,
+    /// Whether the whole window was captured instead of the client area.
+    frame: bool,
+    /// What Windows refused to turn off, when it refused something.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+}
+
+/// A PNG path in the temporary directory, unique because it carries the process
+/// id and the current time in nanoseconds.
+fn temporary_png_path() -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    std::env::temp_dir().join(format!(
+        "gentle-view-screenshot-{}-{stamp}.png",
+        std::process::id()
+    ))
 }
 
 /// `focus --json` output.

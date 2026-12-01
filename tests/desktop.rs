@@ -12,7 +12,8 @@
 //! cannot hang the suite.
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
@@ -130,9 +131,18 @@ impl Drop for LaunchedApp {
 /// Start the test window through `gentle-view launch` and return the app plus
 /// the parsed `launch --json` output.
 fn launch_example(title: &str) -> (LaunchedApp, Value) {
+    launch_window(title, &[])
+}
+
+/// Start the test window with extra arguments of its own, for example
+/// `--maximized`.
+fn launch_window(title: &str, extra: &[&str]) -> (LaunchedApp, Value) {
     let example = example_exe();
     let example = example.to_str().expect("the example path is valid utf-8");
-    let launched = run(&["launch", "--json", "--", example, title]);
+    let mut args = vec!["launch", "--json", "--", example];
+    args.extend_from_slice(extra);
+    args.push(title);
+    let launched = run(&args);
     assert!(
         launched.status.success(),
         "launch exited with {}, stderr: {}",
@@ -160,6 +170,138 @@ fn window_id(launched: &Value) -> String {
         .as_i64()
         .expect("launch reports a window id")
         .to_string()
+}
+
+/// The colors `examples/test_window.rs` paints, in RGB.
+const TOP_LEFT: (u8, u8, u8) = (255, 0, 0);
+const MARKER: (u8, u8, u8) = (240, 180, 40);
+const BOTTOM_RIGHT: (u8, u8, u8) = (0, 200, 60);
+const BACKGROUND: (u8, u8, u8) = (32, 96, 160);
+
+/// Path of a screenshot a test writes, removed when the test ends.
+struct ScratchPng {
+    path: PathBuf,
+}
+
+impl ScratchPng {
+    fn new() -> Self {
+        Self {
+            path: std::env::temp_dir().join(format!(
+                "gentle-view-shot-{}-{}.png",
+                std::process::id(),
+                SCRATCH.fetch_add(1, Ordering::Relaxed)
+            )),
+        }
+    }
+
+    fn as_arg(&self) -> &str {
+        self.path.to_str().expect("the scratch path is valid utf-8")
+    }
+}
+
+impl Drop for ScratchPng {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// A decoded capture.
+struct Captured {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl Captured {
+    fn pixel(&self, x: u32, y: u32) -> (u8, u8, u8) {
+        assert!(
+            x < self.width && y < self.height,
+            "({x}, {y}) is outside the {}x{} capture",
+            self.width,
+            self.height
+        );
+        let offset = ((y * self.width + x) * 4) as usize;
+        (
+            self.rgba[offset],
+            self.rgba[offset + 1],
+            self.rgba[offset + 2],
+        )
+    }
+
+    fn assert_color(&self, x: u32, y: u32, expected: (u8, u8, u8), what: &str) {
+        let actual = self.pixel(x, y);
+        assert_eq!(
+            actual, expected,
+            "{what} must be at ({x}, {y}) of the capture, but the {}x{} image has {actual:?}",
+            self.width, self.height
+        );
+    }
+
+    /// Sample the four regions the example paints. The blocks are at the
+    /// corners and in the middle of the window, so these points hold whatever
+    /// the display scaling of the app is.
+    fn assert_painted_regions(&self) {
+        self.assert_color(20, 20, TOP_LEFT, "the top-left block");
+        self.assert_color(self.width / 2, self.height / 2, MARKER, "the middle block");
+        self.assert_color(
+            self.width - 20,
+            self.height - 20,
+            BOTTOM_RIGHT,
+            "the bottom-right block",
+        );
+        self.assert_color(
+            self.width / 8,
+            self.height / 4,
+            BACKGROUND,
+            "the background",
+        );
+    }
+}
+
+/// Decode a PNG file, whatever encoder wrote it.
+fn decode_png(path: &Path) -> Captured {
+    let data =
+        fs::read(path).unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    let mut reader = png::Decoder::new(Cursor::new(data))
+        .read_info()
+        .expect("a screenshot must be a valid PNG");
+    let mut buffer = vec![0; reader.output_buffer_size().expect("a known image size")];
+    let info = reader
+        .next_frame(&mut buffer)
+        .expect("a readable PNG frame");
+    assert_eq!(
+        info.color_type,
+        png::ColorType::Rgba,
+        "a screenshot must be RGBA, got {:?}",
+        info.color_type
+    );
+    buffer.truncate(info.buffer_size());
+    Captured {
+        width: info.width,
+        height: info.height,
+        rgba: buffer,
+    }
+}
+
+/// Run `gentle-view screenshot` for window `id` into `path`.
+fn screenshot_to(id: &str, path: &ScratchPng, extra: &[&str]) -> CliRun {
+    let mut args = vec!["screenshot", id, "-o", path.as_arg()];
+    args.extend_from_slice(extra);
+    run(&args)
+}
+
+#[cfg(windows)]
+fn minimize_window(id: i64) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
+
+    // SAFETY: `id` is the handle of the window `gentle-view launch` reported.
+    let _ = unsafe { ShowWindow(HWND(id as *mut core::ffi::c_void), SW_MINIMIZE) };
+}
+
+#[cfg(not(windows))]
+fn minimize_window(_id: i64) {
+    panic!("the desktop tests need Windows")
 }
 
 #[test]
@@ -314,5 +456,203 @@ fn desktop_launch_times_out_when_the_app_opens_no_window() {
         launched.stderr.contains("no visible window"),
         "launch must explain that no window appeared, got stderr:\n{}",
         launched.stderr
+    );
+}
+
+#[test]
+fn desktop_screenshot_writes_a_png_of_the_client_area_with_the_painted_colors() {
+    let (_app, launched) = launch_example("gentle-view screenshot test");
+    let id = window_id(&launched);
+    let resized = run(&["resize", &id, "640x480"]);
+    assert!(
+        resized.status.success(),
+        "resize exited with {}, stderr: {}",
+        resized.status,
+        resized.stderr
+    );
+
+    let shot = ScratchPng::new();
+    let captured = screenshot_to(&id, &shot, &[]);
+    assert!(
+        captured.status.success(),
+        "screenshot exited with {}, stderr: {}",
+        captured.status,
+        captured.stderr
+    );
+    assert!(
+        captured
+            .stdout
+            .contains(&format!("path: {}", shot.as_arg()))
+            && captured.stdout.contains("width: 640")
+            && captured.stdout.contains("height: 480"),
+        "screenshot must print the path, width and height of the client capture, got:\n{}",
+        captured.stdout
+    );
+
+    let image = decode_png(&shot.path);
+    assert_eq!(
+        (image.width, image.height),
+        (640, 480),
+        "a screenshot must be the client area `resize` reported, but the PNG is {}x{}",
+        image.width,
+        image.height
+    );
+    image.assert_painted_regions();
+}
+
+#[test]
+fn desktop_screenshot_json_prints_the_path_size_window_and_frame_flag() {
+    let (_app, launched) = launch_example("gentle-view screenshot json test");
+    let id = window_id(&launched);
+    let resized = run(&["resize", &id, "500x400"]);
+    assert!(
+        resized.status.success(),
+        "resize exited with {}, stderr: {}",
+        resized.status,
+        resized.stderr
+    );
+
+    let captured = run(&["screenshot", &id, "--json"]);
+    assert!(
+        captured.status.success(),
+        "screenshot --json exited with {}, stderr: {}",
+        captured.status,
+        captured.stderr
+    );
+    let text = captured.stdout;
+    let printed: Value = serde_json::from_str(text.trim())
+        .unwrap_or_else(|error| panic!("screenshot --json printed invalid JSON: {error}\n{text}"));
+
+    assert_eq!(printed["width"].as_u64(), Some(500), "{text}");
+    assert_eq!(printed["height"].as_u64(), Some(400), "{text}");
+    assert_eq!(printed["frame"].as_bool(), Some(false), "{text}");
+    assert_eq!(printed["window_id"], id.parse::<i64>().unwrap(), "{text}");
+    let path = printed["path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("screenshot --json must report the file it wrote, got:\n{text}"))
+        .to_string();
+    assert!(
+        Path::new(&path).is_file(),
+        "screenshot --json reported {path}, which does not exist:\n{text}"
+    );
+
+    // The image itself is the client area, painted by the example window.
+    let image = decode_png(Path::new(&path));
+    let _ = fs::remove_file(&path);
+    assert_eq!((image.width, image.height), (500, 400), "{text}");
+    image.assert_painted_regions();
+}
+
+#[test]
+fn desktop_screenshot_still_shows_a_window_another_window_covers() {
+    let (_app, launched) = launch_example("gentle-view screenshot covered test");
+    let id = window_id(&launched);
+    let resized = run(&["resize", &id, "640x480"]);
+    assert!(
+        resized.status.success(),
+        "resize exited with {}, stderr: {}",
+        resized.status,
+        resized.stderr
+    );
+
+    // A maximized window covers the whole screen, so the window captured below
+    // is behind another one: that is what Windows Graphics Capture is for.
+    let (_cover, cover) = launch_window("gentle-view screenshot cover", &["--maximized"]);
+    let focused = run(&["focus", &window_id(&cover)]);
+    assert!(
+        focused.status.success(),
+        "focus exited with {}, stderr: {}",
+        focused.status,
+        focused.stderr
+    );
+
+    let shot = ScratchPng::new();
+    let captured = screenshot_to(&id, &shot, &[]);
+    assert!(
+        captured.status.success(),
+        "screenshot of a covered window exited with {}, stderr: {}",
+        captured.status,
+        captured.stderr
+    );
+
+    let image = decode_png(&shot.path);
+    assert_eq!(
+        (image.width, image.height),
+        (640, 480),
+        "a covered window keeps its size, got {}x{}",
+        image.width,
+        image.height
+    );
+    image.assert_painted_regions();
+}
+
+#[test]
+fn desktop_screenshot_of_a_minimized_window_fails_with_a_clear_message() {
+    let (_app, launched) = launch_example("gentle-view screenshot minimized test");
+    let id = window_id(&launched);
+    let handle = id.parse::<i64>().expect("the window id is a number");
+    minimize_window(handle);
+    thread::sleep(Duration::from_millis(300));
+
+    let shot = ScratchPng::new();
+    let captured = screenshot_to(&id, &shot, &[]);
+
+    assert!(
+        !captured.status.success(),
+        "a minimized window cannot be captured, but screenshot exited with {} and printed:\n{}",
+        captured.status,
+        captured.stdout
+    );
+    assert!(
+        captured.stderr.contains("minimized") && captured.stderr.contains("focus"),
+        "screenshot must say the window is minimized and suggest focus, got stderr:\n{}",
+        captured.stderr
+    );
+    assert!(
+        !shot.path.exists(),
+        "a failed capture must not leave a file behind: {}",
+        shot.path.display()
+    );
+}
+
+#[test]
+fn desktop_screenshot_frame_is_not_smaller_than_the_client_capture() {
+    let (_app, launched) = launch_example("gentle-view screenshot frame test");
+    let id = window_id(&launched);
+    let resized = run(&["resize", &id, "640x480"]);
+    assert!(
+        resized.status.success(),
+        "resize exited with {}, stderr: {}",
+        resized.status,
+        resized.stderr
+    );
+
+    let client = ScratchPng::new();
+    let client_capture = screenshot_to(&id, &client, &[]);
+    assert!(
+        client_capture.status.success(),
+        "screenshot exited with {}, stderr: {}",
+        client_capture.status,
+        client_capture.stderr
+    );
+    let client_image = decode_png(&client.path);
+    assert_eq!((client_image.width, client_image.height), (640, 480));
+
+    let frame = ScratchPng::new();
+    let frame_capture = screenshot_to(&id, &frame, &["--frame"]);
+    assert!(
+        frame_capture.status.success(),
+        "screenshot --frame exited with {}, stderr: {}",
+        frame_capture.status,
+        frame_capture.stderr
+    );
+    let frame_image = decode_png(&frame.path);
+    assert!(
+        frame_image.width >= client_image.width && frame_image.height >= client_image.height,
+        "the whole window is at least as large as its client area, got a {}x{} frame for a {}x{} client",
+        frame_image.width,
+        frame_image.height,
+        client_image.width,
+        client_image.height
     );
 }

@@ -5,8 +5,8 @@
 //! Linux and macOS until those backends exist.
 
 use super::{
-    AccessibilityNode, Backend, Error, Image, KeyChord, LaunchRequest, LaunchedWindow, Result,
-    Size, WindowGeometry, WindowHandle, WindowInfo,
+    AccessibilityNode, Backend, Capture, CaptureRequest, Error, KeyChord, LaunchRequest,
+    LaunchedWindow, Result, Size, WindowGeometry, WindowHandle, WindowInfo,
 };
 
 /// Backend used when no platform backend exists for the current OS.
@@ -38,7 +38,7 @@ impl Backend for UnsupportedBackend {
         unsupported()
     }
 
-    fn capture(&self, _window: WindowHandle) -> Result<Image> {
+    fn capture(&self, _request: &CaptureRequest) -> Result<Capture> {
         unsupported()
     }
 
