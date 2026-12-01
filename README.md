@@ -22,10 +22,14 @@ today; everything else is on the [roadmap](#roadmap).
 | `gentle-view focus` | Bring a window to the foreground |
 | `gentle-view resize` | Set the client area of a window to an exact size |
 | `gentle-view screenshot` | Capture a window as a PNG file with Windows Graphics Capture |
+| `gentle-view type` | Type Unicode text into a window, independent of the keyboard layout |
+| `gentle-view key` | Press a key, a shortcut (`ctrl+shift+p`) or a sequence of shortcuts |
+| `gentle-view click` / `hover` / `drag` | Click, move and drag at a client-area pixel, with any mouse button |
+| `gentle-view scroll` | Scroll with the mouse wheel, at the middle of the window or at a pixel |
 
-Typing, clicks and the accessibility tree are defined in the code but not
-implemented yet: `doctor` reports them as `not implemented yet` and those backend
-calls return an error instead of pretending to work.
+The accessibility tree is defined in the code but not implemented yet: `doctor`
+reports it as `not implemented yet` and the backend call returns an error
+instead of pretending to work.
 
 ## Requirements
 
@@ -130,9 +134,9 @@ on this machine. Follow these steps in order and do not skip any.
    - Run: `gentle-view doctor --json`
      Expected: one JSON object with the keys `os`, `arch`, `backend` and
      `capabilities`. On Windows, `os` is "windows" and `backend` is "windows".
-     `window_listing`, `launch`, `window_control` and `capture` report
-     "implemented". `input` and `accessibility` report "not_implemented_yet";
-     that is expected for this early version and is not an install failure.
+     `window_listing`, `launch`, `window_control`, `capture` and `input` report
+     "implemented". `accessibility` reports "not_implemented_yet"; that is
+     expected for this early version and is not an install failure.
 
 6. If step 4 failed because the linker is missing (`link.exe not found` or any
    other linker error), install the Visual Studio C++ build tools, open a NEW
@@ -174,7 +178,7 @@ capabilities:
   launch: implemented
   focus/resize: implemented
   capture: implemented
-  input: not implemented yet
+  input: implemented
   accessibility: not implemented yet
 ```
 
@@ -310,15 +314,114 @@ What does not work, and why:
 - **Older Windows 10 builds** (before version 2004) always keep the yellow
   border; there is no way to hide it there.
 
+### Type, press keys and use the mouse
+
+```bash
+# Type Unicode text: accents, emoji and any other character arrive as they are,
+# whatever the keyboard layout of the machine is.
+gentle-view type 131072 "hola ñandú 🚀"
+
+# One shortcut, by virtual key: ctrl+s is the S key on any layout.
+gentle-view key 131072 ctrl+shift+p
+
+# A sequence of shortcuts, pressed in that order.
+gentle-view key 131072 "ctrl+k ctrl+s"
+
+# A command palette flow: open it, type the command, run it.
+gentle-view key 131072 ctrl+shift+p
+gentle-view type 131072 "Change Theme"
+gentle-view key 131072 enter
+
+# Mouse: a client point, a button and how many clicks, a hover, a drag, the wheel.
+gentle-view click 131072 420 180
+gentle-view click 131072 420 180 --button right --count 2
+gentle-view hover 131072 420 180
+gentle-view drag 131072 100 400 600 400
+gentle-view scroll 131072 -3                 # three notches down, at the middle
+gentle-view scroll 131072 -3 --at 420 180    # ... at a client point
+```
+
+Every input command prints what it sent and, with `--json`, one object that
+describes it (`action`, `window_id`, the text or the point, the button, the
+count, `delivery`).
+
+`type` sends the text as Unicode code units, so no keyboard layout can change
+what arrives, and a newline types **Enter**. `key` addresses the key by
+virtual-key code: a letter `a`-`z` or a digit `0`-`9` is the same physical key on
+every layout (`ctrl+s` is `VK_S` on a Spanish keyboard too). The modifiers are
+`ctrl` (`control`), `shift`, `alt` and `win` (`super`, `meta`); the named keys
+are `enter`, `esc` (`escape`), `tab`, `space`, `backspace`, `delete`, `insert`,
+`home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right` and `f1` to
+`f24`. Names are case-insensitive, and an unknown name exits non-zero with the
+list of valid ones.
+
+A single other character (a punctuation key such as `/`, `,`, `.`, `-`, `[` or
+`ñ`) has no fixed key: `key` resolves it with the keyboard layout of the
+**target window** (`VkKeyScanExW`), so the app receives that character, plus the
+`shift`, `ctrl` or `alt` that layout needs for it. Pointing at the character is
+therefore reliable; the same chord can be a different physical key on a machine
+with another layout.
+
+### Every coordinate is a pixel of a screenshot
+
+`click`, `hover`, `drag` and `scroll --at` take **client-area physical pixels**:
+`(0, 0)` is the top-left corner of the client area and `(width - 1, height - 1)`
+its bottom-right corner — exactly the pixels a default `screenshot` of that
+window shows, so an agent can point at what it saw:
+
+```bash
+gentle-view screenshot 131072 -o before.png   # an 800x600 PNG of the client area
+gentle-view click 131072 400 300              # the middle pixel of that PNG
+```
+
+A point outside the client area is rejected before anything is sent, with a
+message that says how large the client area is. `scroll` uses the middle of the
+client area when `--at` is missing and prints the point it scrolled at. The
+target app must be DPI aware for its own messages to carry those same numbers;
+GPUI apps are, and so is `examples/test_window.rs`.
+
+### Input never lands in another app
+
+By default every input command brings the window to the foreground with the same
+logic as `focus`, **checks that it really is the foreground window**, and only
+then sends the input. When another window keeps the foreground the command exits
+non-zero without sending anything: typing into whatever app you are working in
+would be worse than an error. A mouse command also refuses a client point that
+another window covers, for the same reason.
+
+`--no-focus` (experimental) is the alternative: it posts the input messages
+(`WM_KEYDOWN`, `WM_KEYUP`, `WM_CHAR`, `WM_MOUSE*`, `WM_MOUSEWHEEL`) straight to
+the window, so the foreground window, the mouse cursor and your own input stay
+where they are. Whether an app reacts depends on how it reads its input —
+keyboard state read with `GetKeyState` does not move, for example — and it is not
+validated on GPUI yet. Prefer the default delivery whenever the focus may move.
+
+## Tests
+
+```bash
+cargo test
+```
+
+The unit and CLI tests run anywhere. The desktop tests (`tests/desktop.rs`) need
+an interactive Windows desktop: they start `examples/test_window`, a bare Win32
+window, and drive it with the real `gentle-view` binary.
+
+> **They send real keyboard and mouse input to the desktop and take the focus
+> for the window they drive, so do not type or click while they run.**
+
+Every test kills the app it started, even when it fails, every `gentle-view` call
+has a 60 second deadline, and the group runs one test at a time because a desktop
+has one foreground window and one mouse cursor. A headless machine skips the
+group: `cargo test --test cli`, or `cargo test -- --skip desktop_`.
+
 ## Roadmap
 
 Windows, in order:
 
-1. Input: `type` (Unicode text), `key` (shortcuts and chords by virtual key, so
-   a Spanish keyboard layout does not get in the way), `click`, `scroll`, and an
-   experimental focus-free mode that posts messages to the window.
-2. `tree`: read the UI Automation accessibility tree, and click elements by
+1. `tree`: read the UI Automation accessibility tree, and click elements by
    selector instead of by pixel.
+2. Validate on a GPUI app what only a bare Win32 window has shown so far: input,
+   capture and the experimental `--no-focus` delivery.
 
 After that:
 

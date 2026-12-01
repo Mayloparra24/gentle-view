@@ -5,8 +5,9 @@
 //! Linux and macOS until those backends exist.
 
 use super::{
-    AccessibilityNode, Backend, Capture, CaptureRequest, Error, KeyChord, LaunchRequest,
-    LaunchedWindow, Result, Size, WindowGeometry, WindowHandle, WindowInfo,
+    AccessibilityNode, Backend, Capture, CaptureRequest, ClickRequest, DragRequest, Error,
+    InputDelivery, KeyChord, LaunchRequest, LaunchedWindow, Point, Result, ScrollRequest, Size,
+    WindowGeometry, WindowHandle, WindowInfo,
 };
 
 /// Backend used when no platform backend exists for the current OS.
@@ -42,19 +43,42 @@ impl Backend for UnsupportedBackend {
         unsupported()
     }
 
-    fn type_text(&self, _window: WindowHandle, _text: &str) -> Result<()> {
+    fn type_text(
+        &self,
+        _window: WindowHandle,
+        _text: &str,
+        _delivery: InputDelivery,
+    ) -> Result<()> {
         unsupported()
     }
 
-    fn press_key(&self, _window: WindowHandle, _chord: KeyChord) -> Result<()> {
+    fn press_key(
+        &self,
+        _window: WindowHandle,
+        _chord: KeyChord,
+        _delivery: InputDelivery,
+    ) -> Result<()> {
         unsupported()
     }
 
-    fn click(&self, _window: WindowHandle, _x: i32, _y: i32) -> Result<()> {
+    fn click(&self, _request: &ClickRequest) -> Result<()> {
         unsupported()
     }
 
-    fn scroll(&self, _window: WindowHandle, _delta_x: i32, _delta_y: i32) -> Result<()> {
+    fn hover(
+        &self,
+        _window: WindowHandle,
+        _position: Point,
+        _delivery: InputDelivery,
+    ) -> Result<()> {
+        unsupported()
+    }
+
+    fn drag(&self, _request: &DragRequest) -> Result<()> {
+        unsupported()
+    }
+
+    fn scroll(&self, _request: &ScrollRequest) -> Result<Point> {
         unsupported()
     }
 

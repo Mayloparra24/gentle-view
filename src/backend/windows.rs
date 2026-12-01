@@ -1,6 +1,6 @@
-//! Windows backend: window enumeration, launching, focus, resizing and
-//! capture today. Input (T4) and UI Automation (T5) land here later and still
-//! return [`Error::NotImplemented`], never a panic.
+//! Windows backend: window enumeration, launching, focus, resizing, capture and
+//! input today. UI Automation (T5) lands here later and still returns
+//! [`Error::NotImplemented`], never a panic.
 //!
 //! Every number here is a physical pixel: `gentle-view` marks its process
 //! per-monitor DPI aware (v2) at start (see [`crate::dpi`]), so a window on a
@@ -53,10 +53,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, Interface, PWSTR};
 
+use super::windows_input;
 use super::{
     AccessibilityNode, Backend, Capability, CapabilityStatus, Capture, CaptureArea, CaptureRequest,
-    Error, Image, KeyChord, LaunchRequest, LaunchedWindow, Rect, Result, Size, WindowGeometry,
-    WindowHandle, WindowInfo,
+    ClickRequest, DragRequest, Error, Image, InputDelivery, KeyChord, LaunchRequest,
+    LaunchedWindow, Point, Rect, Result, ScrollRequest, Size, WindowGeometry, WindowHandle,
+    WindowInfo,
 };
 
 /// How long to wait between two looks for a window while `launch` waits.
@@ -101,8 +103,9 @@ impl Backend for WindowsBackend {
             Capability::WindowListing
             | Capability::Launch
             | Capability::WindowControl
-            | Capability::Capture => CapabilityStatus::Implemented,
-            Capability::Input | Capability::Accessibility => CapabilityStatus::NotImplementedYet,
+            | Capability::Capture
+            | Capability::Input => CapabilityStatus::Implemented,
+            Capability::Accessibility => CapabilityStatus::NotImplementedYet,
         }
     }
 
@@ -168,11 +171,7 @@ impl Backend for WindowsBackend {
     fn focus(&self, window: WindowHandle) -> Result<()> {
         let hwnd = to_hwnd(window);
         let handle = window.0;
-        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-            return Err(Error::Failed(format!(
-                "window {handle} does not exist (find the ids with `gentle-view windows`)"
-            )));
-        }
+        existing(hwnd, handle)?;
 
         // SAFETY: every call below takes the handle this backend just validated
         // and writes only into locals owned here.
@@ -276,11 +275,7 @@ impl Backend for WindowsBackend {
         let handle = request.window.0;
         // SAFETY: both calls only query the handle.
         unsafe {
-            if !IsWindow(Some(hwnd)).as_bool() {
-                return Err(Error::Failed(format!(
-                    "window {handle} does not exist (find the ids with `gentle-view windows`)"
-                )));
-            }
+            existing(hwnd, handle)?;
             if IsIconic(hwnd).as_bool() {
                 return Err(Error::Failed(format!(
                     "window {handle} is minimized: a minimized window has nothing to draw, so \
@@ -299,20 +294,33 @@ impl Backend for WindowsBackend {
         Ok(Capture { image, warnings })
     }
 
-    fn type_text(&self, _window: WindowHandle, _text: &str) -> Result<()> {
-        not_implemented("typing text")
+    fn type_text(&self, window: WindowHandle, text: &str, delivery: InputDelivery) -> Result<()> {
+        windows_input::type_text(self, window, text, delivery)
     }
 
-    fn press_key(&self, _window: WindowHandle, _chord: KeyChord) -> Result<()> {
-        not_implemented("pressing a key")
+    fn press_key(
+        &self,
+        window: WindowHandle,
+        chord: KeyChord,
+        delivery: InputDelivery,
+    ) -> Result<()> {
+        windows_input::press_key(self, window, chord, delivery)
     }
 
-    fn click(&self, _window: WindowHandle, _x: i32, _y: i32) -> Result<()> {
-        not_implemented("clicking")
+    fn click(&self, request: &ClickRequest) -> Result<()> {
+        windows_input::click(self, request)
     }
 
-    fn scroll(&self, _window: WindowHandle, _delta_x: i32, _delta_y: i32) -> Result<()> {
-        not_implemented("scrolling")
+    fn hover(&self, window: WindowHandle, position: Point, delivery: InputDelivery) -> Result<()> {
+        windows_input::hover(self, window, position, delivery)
+    }
+
+    fn drag(&self, request: &DragRequest) -> Result<()> {
+        windows_input::drag(self, request)
+    }
+
+    fn scroll(&self, request: &ScrollRequest) -> Result<Point> {
+        windows_input::scroll(self, request)
     }
 
     fn accessibility_tree(&self, _window: WindowHandle) -> Result<AccessibilityNode> {
@@ -324,8 +332,29 @@ fn not_implemented<T>(operation: &'static str) -> Result<T> {
     Err(Error::NotImplemented(operation))
 }
 
-fn to_hwnd(handle: WindowHandle) -> HWND {
+/// The error every command reports for a window id that no longer exists.
+fn missing_window(handle: i64) -> Error {
+    Error::Failed(format!(
+        "window {handle} does not exist (find the ids with `gentle-view windows`)"
+    ))
+}
+
+/// Fail with [`missing_window`] unless Windows still knows `hwnd`.
+pub(super) fn existing(hwnd: HWND, handle: i64) -> Result<()> {
+    // SAFETY: only queries the handle.
+    if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        Ok(())
+    } else {
+        Err(missing_window(handle))
+    }
+}
+
+pub(super) fn to_hwnd(handle: WindowHandle) -> HWND {
     HWND(handle.0 as *mut c_void)
+}
+
+pub(super) fn from_hwnd(hwnd: HWND) -> WindowHandle {
+    WindowHandle(hwnd.0 as i64)
 }
 
 /// Keep the app `launch` starts from holding our own standard handles.
@@ -345,10 +374,6 @@ fn stop_sharing_standard_handles() {
             let _ = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) };
         }
     }
-}
-
-fn from_hwnd(hwnd: HWND) -> WindowHandle {
-    WindowHandle(hwnd.0 as i64)
 }
 
 /// Every visible, non-cloaked top-level window of the current desktop.
@@ -534,7 +559,7 @@ fn first_window_of(pids: &[u32]) -> Result<Option<WindowInfo>> {
 }
 
 /// Outer bounds and client size of the window.
-fn geometry_of(hwnd: HWND) -> Result<WindowGeometry> {
+pub(super) fn geometry_of(hwnd: HWND) -> Result<WindowGeometry> {
     let handle = from_hwnd(hwnd).0;
     // SAFETY: both calls only read the geometry of `hwnd`.
     unsafe {
@@ -815,10 +840,10 @@ fn failed(handle: i64, error: impl std::fmt::Display) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::Modifiers;
+    use crate::backend::{Key, Modifiers, MouseButton, ScrollRequest};
 
     #[test]
-    fn window_commands_are_reported_as_implemented() {
+    fn window_and_input_commands_are_reported_as_implemented() {
         let backend = WindowsBackend::new();
 
         assert_eq!(backend.name(), "windows");
@@ -827,6 +852,7 @@ mod tests {
             Capability::Launch,
             Capability::WindowControl,
             Capability::Capture,
+            Capability::Input,
         ] {
             assert_eq!(
                 backend.capability_status(capability),
@@ -834,42 +860,88 @@ mod tests {
                 "{capability:?} must be reported as implemented"
             );
         }
-        for capability in [Capability::Input, Capability::Accessibility] {
-            assert_eq!(
-                backend.capability_status(capability),
-                CapabilityStatus::NotImplementedYet,
-                "{capability:?} must be reported as not implemented yet"
-            );
-        }
+        assert_eq!(
+            backend.capability_status(Capability::Accessibility),
+            CapabilityStatus::NotImplementedYet,
+            "accessibility has no Windows implementation yet"
+        );
     }
 
     #[test]
-    fn the_remaining_stubs_report_not_implemented_instead_of_panicking() {
+    fn the_accessibility_tree_reports_not_implemented_instead_of_panicking() {
+        let backend = WindowsBackend::new();
+
+        let error = backend
+            .accessibility_tree(WindowHandle(1))
+            .expect_err("a stub must fail instead of pretending it worked");
+
+        assert!(
+            matches!(error, Error::NotImplemented(_)),
+            "a stub must report NotImplemented, got: {error}"
+        );
+        assert!(
+            error.to_string().ends_with("is not implemented yet"),
+            "the error must say it is not implemented, got: {error}"
+        );
+    }
+
+    #[test]
+    fn input_of_a_window_that_does_not_exist_fails_before_sending_anything() {
         let backend = WindowsBackend::new();
         let window = WindowHandle(1);
-        let chord = KeyChord {
-            virtual_key: b'A' as u16,
-            modifiers: Modifiers::default(),
-        };
+        let expected = Error::Failed(
+            "window 1 does not exist (find the ids with `gentle-view windows`)".to_string(),
+        );
 
-        let errors = [
-            backend.type_text(window, "hola").err(),
-            backend.press_key(window, chord).err(),
-            backend.click(window, 10, 20).err(),
-            backend.scroll(window, 0, -3).err(),
-            backend.accessibility_tree(window).err(),
-        ];
+        for delivery in [InputDelivery::Focus, InputDelivery::PostMessage] {
+            let errors = [
+                backend.type_text(window, "hola", delivery).err(),
+                backend
+                    .press_key(
+                        window,
+                        KeyChord {
+                            key: Key::Virtual(b'A' as u16),
+                            modifiers: Modifiers::default(),
+                        },
+                        delivery,
+                    )
+                    .err(),
+                backend.hover(window, Point { x: 1, y: 1 }, delivery).err(),
+                backend
+                    .click(&ClickRequest {
+                        window,
+                        position: Point { x: 1, y: 1 },
+                        button: MouseButton::Left,
+                        count: 1,
+                        delivery,
+                    })
+                    .err(),
+                backend
+                    .drag(&DragRequest {
+                        window,
+                        from: Point { x: 1, y: 1 },
+                        to: Point { x: 2, y: 2 },
+                        delivery,
+                    })
+                    .err(),
+                backend
+                    .scroll(&ScrollRequest {
+                        window,
+                        delta_x: 0,
+                        delta_y: -3,
+                        at: None,
+                        delivery,
+                    })
+                    .err(),
+            ];
 
-        for error in errors {
-            let error = error.expect("a stub must fail instead of pretending it worked");
-            assert!(
-                matches!(error, Error::NotImplemented(_)),
-                "a stub must report NotImplemented, got: {error}"
-            );
-            assert!(
-                error.to_string().ends_with("is not implemented yet"),
-                "the error must say it is not implemented, got: {error}"
-            );
+            for error in errors {
+                assert_eq!(
+                    error.expect("input to a window that does not exist must fail"),
+                    expected,
+                    "{delivery} must report the missing window before it sends anything"
+                );
+            }
         }
     }
 

@@ -168,7 +168,7 @@ fn unknown_subcommand_exits_non_zero_with_a_message_on_stderr() {
 }
 
 #[test]
-fn doctor_reports_window_commands_as_implemented_and_the_rest_as_not_implemented() {
+fn doctor_reports_every_implemented_capability_and_the_rest_as_not_implemented() {
     let output = run(&["doctor"]);
 
     assert!(
@@ -179,18 +179,22 @@ fn doctor_reports_window_commands_as_implemented_and_the_rest_as_not_implemented
     );
 
     let text = stdout(&output);
-    for capability in ["window listing", "launch", "focus/resize", "capture"] {
+    for capability in [
+        "window listing",
+        "launch",
+        "focus/resize",
+        "capture",
+        "input",
+    ] {
         assert!(
             text.contains(&format!("  {capability}: implemented")),
             "doctor must report {capability} as implemented, got:\n{text}"
         );
     }
-    for capability in ["input", "accessibility"] {
-        assert!(
-            text.contains(&format!("  {capability}: not implemented yet")),
-            "doctor must keep {capability} as not implemented yet, got:\n{text}"
-        );
-    }
+    assert!(
+        text.contains("  accessibility: not implemented yet"),
+        "doctor must keep accessibility as not implemented yet, got:\n{text}"
+    );
 }
 
 #[test]
@@ -221,16 +225,20 @@ fn doctor_json_reports_the_status_of_every_capability() {
             .to_string()
     };
 
-    for name in ["window_listing", "launch", "window_control", "capture"] {
+    for name in [
+        "window_listing",
+        "launch",
+        "window_control",
+        "capture",
+        "input",
+    ] {
         assert_eq!(status(name), "implemented", "{name} must be implemented");
     }
-    for name in ["input", "accessibility"] {
-        assert_eq!(
-            status(name),
-            "not_implemented_yet",
-            "{name} must stay not implemented yet"
-        );
-    }
+    assert_eq!(
+        status("accessibility"),
+        "not_implemented_yet",
+        "accessibility must stay not implemented yet"
+    );
 }
 
 #[test]
@@ -245,7 +253,19 @@ fn help_lists_every_window_command() {
     );
 
     let text = stdout(&output);
-    for command in ["windows", "launch", "focus", "resize", "screenshot"] {
+    for command in [
+        "windows",
+        "launch",
+        "focus",
+        "resize",
+        "screenshot",
+        "type",
+        "key",
+        "click",
+        "hover",
+        "drag",
+        "scroll",
+    ] {
         assert!(
             text.contains(command),
             "--help must document the {command} command, got:\n{text}"
@@ -329,6 +349,39 @@ fn screenshot_reports_a_window_id_that_does_not_exist() {
     assert!(
         stderr(&output).contains("window 12 does not exist"),
         "screenshot must say which window it could not capture, got stderr:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn key_rejects_an_unknown_key_name_and_lists_the_valid_ones() {
+    let output = run(&["key", "123", "ctrl+foo"]);
+
+    assert!(
+        !output.status.success(),
+        "an unknown key name must fail before anything is sent"
+    );
+    let text = stderr(&output);
+    assert!(
+        text.contains("unknown key \"foo\""),
+        "key must say which name it does not know, got stderr:\n{text}"
+    );
+    for name in ["enter", "pagedown", "f1-f24", "a-z", "0-9"] {
+        assert!(
+            text.contains(name),
+            "key must list {name} among the valid keys, got stderr:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn click_rejects_a_count_of_zero() {
+    let output = run(&["click", "123", "10", "10", "--count", "0"]);
+
+    assert!(!output.status.success(), "--count 0 must fail");
+    assert!(
+        stderr(&output).contains("--count 1 or more"),
+        "click must explain that it needs at least one press, got stderr:\n{}",
         stderr(&output)
     );
 }

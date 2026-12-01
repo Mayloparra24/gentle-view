@@ -16,6 +16,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,8 +26,27 @@ use serde_json::Value;
 /// Deadline for one `gentle-view` call: a test fails instead of hanging.
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long a test waits for the window to log the input it should have
+/// received: the window processes the messages after `gentle-view` returned.
+const LOG_DEADLINE: Duration = Duration::from_secs(10);
+
 /// Counter that keeps the scratch file names of parallel tests apart.
 static SCRATCH: AtomicU32 = AtomicU32::new(0);
+
+/// Serializes the desktop tests: they all share one desktop.
+///
+/// The desktop has one foreground window, one mouse cursor and one Z-order, and
+/// these tests create and raise real windows and send real input, so two of them
+/// at the same time would take the foreground from each other, cover each
+/// other's windows and send input to the wrong app. Each test takes this guard
+/// first and keeps it until it ends.
+static DESKTOP: Mutex<()> = Mutex::new(());
+
+fn desktop_guard() -> MutexGuard<'static, ()> {
+    DESKTOP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// What one `gentle-view` run printed and how it ended.
 struct CliRun {
@@ -290,6 +310,95 @@ fn screenshot_to(id: &str, path: &ScratchPng, extra: &[&str]) -> CliRun {
     run(&args)
 }
 
+/// The file `examples/test_window.rs --log` appends one line per received input
+/// to.
+struct ScratchLog {
+    path: PathBuf,
+}
+
+impl ScratchLog {
+    fn new() -> Self {
+        Self {
+            path: std::env::temp_dir().join(format!(
+                "gentle-view-input-{}-{}.log",
+                std::process::id(),
+                SCRATCH.fetch_add(1, Ordering::Relaxed)
+            )),
+        }
+    }
+
+    fn as_arg(&self) -> &str {
+        self.path.to_str().expect("the scratch path is valid utf-8")
+    }
+
+    /// Every line the window has logged so far.
+    fn lines(&self) -> Vec<String> {
+        fs::read_to_string(&self.path)
+            .map(|text| text.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// What every line starting with `prefix` says after it, in the order the
+    /// window received them.
+    fn payloads(&self, prefix: &str) -> Vec<String> {
+        self.lines()
+            .iter()
+            .filter_map(|line| line.strip_prefix(prefix).map(str::to_string))
+            .collect()
+    }
+
+    /// The characters the window received, joined in the order it got them.
+    fn characters(&self) -> String {
+        self.payloads("char ").concat()
+    }
+
+    /// The input lines, without the mouse moves the cursor makes on its way.
+    fn input_lines(&self) -> Vec<String> {
+        self.lines()
+            .into_iter()
+            .filter(|line| !line.starts_with("mouse move"))
+            .collect()
+    }
+
+    /// Wait until the window logged what `done` accepts, then return every line.
+    fn wait_for(&self, what: &str, done: impl Fn(&ScratchLog) -> bool) -> Vec<String> {
+        let deadline = Instant::now() + LOG_DEADLINE;
+        loop {
+            if done(self) {
+                return self.lines();
+            }
+            let lines = self.lines();
+            if Instant::now() >= deadline {
+                panic!(
+                    "waited {LOG_DEADLINE:?} for {what}, but the window logged:\n{}",
+                    lines.join("\n")
+                );
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for ScratchLog {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// The window Windows has in the foreground right now.
+#[cfg(windows)]
+fn foreground_window() -> i64 {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    // SAFETY: `GetForegroundWindow` only queries the window manager.
+    unsafe { GetForegroundWindow().0 as i64 }
+}
+
+#[cfg(not(windows))]
+fn foreground_window() -> i64 {
+    panic!("the desktop tests need Windows")
+}
+
 #[cfg(windows)]
 fn minimize_window(id: i64) {
     use windows::Win32::Foundation::HWND;
@@ -306,6 +415,7 @@ fn minimize_window(_id: i64) {
 
 #[test]
 fn desktop_launch_prints_the_window_of_the_process_it_started() {
+    let _desktop = desktop_guard();
     let (_app, launched) = launch_example("gentle-view launch test");
     let window = &launched["window"];
 
@@ -376,6 +486,7 @@ fn desktop_launch_prints_the_window_of_the_process_it_started() {
 
 #[test]
 fn desktop_resize_sets_the_client_area_to_exactly_the_requested_size() {
+    let _desktop = desktop_guard();
     let (_app, launched) = launch_example("gentle-view resize test");
     let id = window_id(&launched);
 
@@ -422,6 +533,7 @@ fn desktop_resize_sets_the_client_area_to_exactly_the_requested_size() {
 
 #[test]
 fn desktop_focus_brings_the_window_to_the_foreground() {
+    let _desktop = desktop_guard();
     let (_app, launched) = launch_example("gentle-view focus test");
     let id = window_id(&launched);
 
@@ -441,6 +553,7 @@ fn desktop_focus_brings_the_window_to_the_foreground() {
 
 #[test]
 fn desktop_launch_times_out_when_the_app_opens_no_window() {
+    let _desktop = desktop_guard();
     let example = example_exe();
     let example = example.to_str().expect("the example path is valid utf-8");
 
@@ -461,6 +574,7 @@ fn desktop_launch_times_out_when_the_app_opens_no_window() {
 
 #[test]
 fn desktop_screenshot_writes_a_png_of_the_client_area_with_the_painted_colors() {
+    let _desktop = desktop_guard();
     let (_app, launched) = launch_example("gentle-view screenshot test");
     let id = window_id(&launched);
     let resized = run(&["resize", &id, "640x480"]);
@@ -502,6 +616,7 @@ fn desktop_screenshot_writes_a_png_of_the_client_area_with_the_painted_colors() 
 
 #[test]
 fn desktop_screenshot_json_prints_the_path_size_window_and_frame_flag() {
+    let _desktop = desktop_guard();
     let (_app, launched) = launch_example("gentle-view screenshot json test");
     let id = window_id(&launched);
     let resized = run(&["resize", &id, "500x400"]);
@@ -545,6 +660,7 @@ fn desktop_screenshot_json_prints_the_path_size_window_and_frame_flag() {
 
 #[test]
 fn desktop_screenshot_still_shows_a_window_another_window_covers() {
+    let _desktop = desktop_guard();
     let (_app, launched) = launch_example("gentle-view screenshot covered test");
     let id = window_id(&launched);
     let resized = run(&["resize", &id, "640x480"]);
@@ -588,6 +704,7 @@ fn desktop_screenshot_still_shows_a_window_another_window_covers() {
 
 #[test]
 fn desktop_screenshot_of_a_minimized_window_fails_with_a_clear_message() {
+    let _desktop = desktop_guard();
     let (_app, launched) = launch_example("gentle-view screenshot minimized test");
     let id = window_id(&launched);
     let handle = id.parse::<i64>().expect("the window id is a number");
@@ -617,6 +734,7 @@ fn desktop_screenshot_of_a_minimized_window_fails_with_a_clear_message() {
 
 #[test]
 fn desktop_screenshot_frame_is_not_smaller_than_the_client_capture() {
+    let _desktop = desktop_guard();
     let (_app, launched) = launch_example("gentle-view screenshot frame test");
     let id = window_id(&launched);
     let resized = run(&["resize", &id, "640x480"]);
@@ -654,5 +772,476 @@ fn desktop_screenshot_frame_is_not_smaller_than_the_client_capture() {
         frame_image.height,
         client_image.width,
         client_image.height
+    );
+}
+
+#[test]
+fn desktop_type_sends_unicode_text_exactly() {
+    let _desktop = desktop_guard();
+    let log = ScratchLog::new();
+    let (_app, launched) = launch_window("gentle-view type test", &["--log", log.as_arg()]);
+    let id = window_id(&launched);
+    let typed = "hola ñandú áé 🚀";
+
+    let output = run(&["type", &id, typed]);
+    assert!(
+        output.status.success(),
+        "type exited with {}, stderr: {}",
+        output.status,
+        output.stderr
+    );
+    assert!(
+        output.stdout.contains("delivery: focus"),
+        "type must report how it delivered the text, got:\n{}",
+        output.stdout
+    );
+    log.wait_for("the typed text", |log| log.characters() == typed);
+}
+
+#[test]
+fn desktop_type_json_describes_the_text_it_sent() {
+    let _desktop = desktop_guard();
+    let log = ScratchLog::new();
+    let (_app, launched) = launch_window("gentle-view type json test", &["--log", log.as_arg()]);
+    let id = window_id(&launched);
+
+    let output = run(&["type", &id, "hola", "--json"]);
+    assert!(
+        output.status.success(),
+        "type --json exited with {}, stderr: {}",
+        output.status,
+        output.stderr
+    );
+    let text = output.stdout;
+    let printed: Value = serde_json::from_str(text.trim())
+        .unwrap_or_else(|error| panic!("type --json printed invalid JSON: {error}\n{text}"));
+    assert_eq!(printed["action"], "type", "{text}");
+    assert_eq!(printed["window_id"], id.parse::<i64>().unwrap(), "{text}");
+    assert_eq!(printed["text"], "hola", "{text}");
+    assert_eq!(printed["delivery"], "focus", "{text}");
+    log.wait_for("the typed text", |log| log.characters() == "hola");
+}
+
+#[test]
+fn desktop_type_turns_a_newline_into_enter() {
+    let _desktop = desktop_guard();
+    let log = ScratchLog::new();
+    let (_app, launched) = launch_window("gentle-view type enter test", &["--log", log.as_arg()]);
+    let id = window_id(&launched);
+    // Windows hands the app `\r` for the Enter key, and the log escapes it.
+    let expected = format!("uno{}dos", '\r'.escape_debug());
+
+    let output = run(&["type", &id, "uno\ndos"]);
+    assert!(
+        output.status.success(),
+        "type exited with {}, stderr: {}",
+        output.status,
+        output.stderr
+    );
+    let lines = log.wait_for("the newline as Enter", |log| {
+        log.characters() == expected && log.payloads("key vk=13 ").len() == 1
+    });
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("key vk=13 ") && line.contains("alt=0")),
+        "a newline must arrive as the Enter key, got:\n{}",
+        lines.join("\n")
+    );
+}
+
+#[test]
+fn desktop_key_ctrl_shift_p_arrives_as_vk_p_with_both_modifiers_down() {
+    let _desktop = desktop_guard();
+    let log = ScratchLog::new();
+    let (_app, launched) = launch_window("gentle-view key test", &["--log", log.as_arg()]);
+    let id = window_id(&launched);
+
+    let output = run(&["key", &id, "ctrl+shift+p"]);
+    assert!(
+        output.status.success(),
+        "key exited with {}, stderr: {}",
+        output.status,
+        output.stderr
+    );
+    assert!(
+        output.stdout.contains("chords: ctrl+shift+p"),
+        "key must report the chord it pressed, got:\n{}",
+        output.stdout
+    );
+    log.wait_for("the chord", |log| !log.payloads("key vk=80 ").is_empty());
+    assert_eq!(
+        log.payloads("key vk=80 "),
+        ["ctrl=1 shift=1 alt=0"],
+        "ctrl+shift+p must arrive as VK P with ctrl and shift held"
+    );
+}
+
+#[test]
+fn desktop_key_sequence_arrives_in_order() {
+    let _desktop = desktop_guard();
+    let log = ScratchLog::new();
+    let (_app, launched) = launch_window("gentle-view key sequence test", &["--log", log.as_arg()]);
+    let id = window_id(&launched);
+
+    let output = run(&["key", &id, "ctrl+k ctrl+s"]);
+    assert!(
+        output.status.success(),
+        "key exited with {}, stderr: {}",
+        output.status,
+        output.stderr
+    );
+    assert!(
+        output.stdout.contains("chords: ctrl+k ctrl+s"),
+        "key must report the sequence it pressed, got:\n{}",
+        output.stdout
+    );
+    let lines = log.wait_for("both chords", |log| {
+        log.payloads("key vk=75 ").len() == 1 && log.payloads("key vk=83 ").len() == 1
+    });
+
+    let pressed: Vec<u16> = lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("key vk="))
+        .filter_map(|line| line.split(' ').next())
+        .filter_map(|virtual_key| virtual_key.parse().ok())
+        .collect();
+    let first = pressed
+        .iter()
+        .position(|virtual_key| *virtual_key == 75)
+        .expect("ctrl+k arrived");
+    let second = pressed
+        .iter()
+        .position(|virtual_key| *virtual_key == 83)
+        .expect("ctrl+s arrived");
+    assert!(
+        first < second,
+        "the sequence must arrive in order, but the window received:\n{}",
+        lines.join("\n")
+    );
+}
+
+#[test]
+fn desktop_click_arrives_at_the_client_point_with_its_button_and_count() {
+    let _desktop = desktop_guard();
+    let log = ScratchLog::new();
+    let (_app, launched) = launch_window("gentle-view click test", &["--log", log.as_arg()]);
+    let id = window_id(&launched);
+    let resized = run(&["resize", &id, "640x480"]);
+    assert!(
+        resized.status.success(),
+        "resize exited with {}, stderr: {}",
+        resized.status,
+        resized.stderr
+    );
+
+    let output = run(&[
+        "click", &id, "200", "150", "--button", "right", "--count", "2",
+    ]);
+    assert!(
+        output.status.success(),
+        "click exited with {}, stderr: {}",
+        output.status,
+        output.stderr
+    );
+    assert!(
+        output.stdout.contains("x: 200")
+            && output.stdout.contains("y: 150")
+            && output.stdout.contains("button: right")
+            && output.stdout.contains("count: 2"),
+        "click must report the point, button and count it sent, got:\n{}",
+        output.stdout
+    );
+    log.wait_for("the two right clicks", |log| {
+        log.payloads("mouse down right ").len() == 2
+    });
+    assert_eq!(
+        log.payloads("mouse down right "),
+        ["x=200 y=150", "x=200 y=150"],
+        "both presses must arrive at the client point the command named"
+    );
+    assert_eq!(
+        log.payloads("mouse up right "),
+        ["x=200 y=150", "x=200 y=150"],
+        "both releases must arrive at the client point the command named"
+    );
+}
+
+#[test]
+fn desktop_hover_and_drag_move_the_mouse_inside_the_window() {
+    let _desktop = desktop_guard();
+    let log = ScratchLog::new();
+    let (_app, launched) = launch_window("gentle-view drag test", &["--log", log.as_arg()]);
+    let id = window_id(&launched);
+    let resized = run(&["resize", &id, "640x480"]);
+    assert!(
+        resized.status.success(),
+        "resize exited with {}, stderr: {}",
+        resized.status,
+        resized.stderr
+    );
+
+    // Move away first: Windows only posts a mouse move when the cursor actually
+    // changes position, and the cursor may still be where a previous test left
+    // it.
+    let away = run(&["hover", &id, "20", "20"]);
+    assert!(
+        away.status.success(),
+        "hover exited with {}, stderr: {}",
+        away.status,
+        away.stderr
+    );
+    let hovered = run(&["hover", &id, "60", "70"]);
+    assert!(
+        hovered.status.success(),
+        "hover exited with {}, stderr: {}",
+        hovered.status,
+        hovered.stderr
+    );
+    assert!(
+        hovered.stdout.contains("x: 60") && hovered.stdout.contains("y: 70"),
+        "hover must report the point it moved to, got:\n{}",
+        hovered.stdout
+    );
+    log.wait_for("the mouse to move to the point", |log| {
+        log.payloads("mouse move ")
+            .contains(&"x=60 y=70".to_string())
+    });
+
+    let dragged = run(&["drag", &id, "100", "120", "300", "220"]);
+    assert!(
+        dragged.status.success(),
+        "drag exited with {}, stderr: {}",
+        dragged.status,
+        dragged.stderr
+    );
+    assert!(
+        dragged.stdout.contains("from: x=100 y=120") && dragged.stdout.contains("to: x=300 y=220"),
+        "drag must report where it started and ended, got:\n{}",
+        dragged.stdout
+    );
+    log.wait_for("the drag", |log| {
+        !log.payloads("mouse down left ").is_empty() && !log.payloads("mouse up left ").is_empty()
+    });
+    assert_eq!(
+        log.payloads("mouse down left "),
+        ["x=100 y=120"],
+        "the drag must press at the point it was given"
+    );
+}
+
+#[test]
+fn desktop_scroll_arrives_with_the_expected_delta_at_the_client_center() {
+    let _desktop = desktop_guard();
+    let log = ScratchLog::new();
+    let (_app, launched) = launch_window("gentle-view scroll test", &["--log", log.as_arg()]);
+    let id = window_id(&launched);
+    let resized = run(&["resize", &id, "640x480"]);
+    assert!(
+        resized.status.success(),
+        "resize exited with {}, stderr: {}",
+        resized.status,
+        resized.stderr
+    );
+
+    let output = run(&["scroll", &id, "-3"]);
+    assert!(
+        output.status.success(),
+        "scroll exited with {}, stderr: {}",
+        output.status,
+        output.stderr
+    );
+    assert!(
+        output.stdout.contains("delta_y: -3")
+            && output.stdout.contains("x: 320")
+            && output.stdout.contains("y: 240"),
+        "scroll must report the notches and the point it scrolled at, which is the \
+         middle of the 640x480 client area by default, got:\n{}",
+        output.stdout
+    );
+    log.wait_for("the wheel", |log| !log.payloads("wheel dy=").is_empty());
+    assert_eq!(
+        log.payloads("wheel dy="),
+        ["-360"],
+        "three notches down are 3 * 120 wheel delta units"
+    );
+}
+
+#[test]
+fn desktop_click_outside_the_client_area_is_rejected_and_sends_nothing() {
+    let _desktop = desktop_guard();
+    let log = ScratchLog::new();
+    let (_app, launched) = launch_window("gentle-view click bounds test", &["--log", log.as_arg()]);
+    let id = window_id(&launched);
+    let resized = run(&["resize", &id, "640x480"]);
+    assert!(
+        resized.status.success(),
+        "resize exited with {}, stderr: {}",
+        resized.status,
+        resized.stderr
+    );
+
+    for (x, y) in [
+        ("10000", "10000"),
+        ("-1", "10"),
+        ("10", "-1"),
+        ("640", "0"),
+        ("0", "480"),
+    ] {
+        let output = run(&["click", &id, x, y]);
+        assert!(
+            !output.status.success(),
+            "click at ({x}, {y}) is outside the 640x480 client area and must fail, but it \
+             exited with {} and printed:\n{}",
+            output.status,
+            output.stdout
+        );
+        assert!(
+            output.stderr.contains("outside the client area of window")
+                && output.stderr.contains("640x480"),
+            "click must say the point is outside the client area and how large it is, \
+             got stderr:\n{}",
+            output.stderr
+        );
+    }
+
+    let output = run(&["scroll", &id, "-3", "--at", "640", "480"]);
+    assert!(
+        !output.status.success(),
+        "scroll at a point outside the client area must fail"
+    );
+    assert!(
+        output.stderr.contains("outside the client area of window"),
+        "scroll must say the point is outside the client area, got stderr:\n{}",
+        output.stderr
+    );
+
+    thread::sleep(Duration::from_millis(200));
+    let input = log.input_lines();
+    assert!(
+        input.is_empty(),
+        "a rejected point must send nothing, but the window received:\n{}",
+        input.join("\n")
+    );
+}
+
+#[test]
+fn desktop_no_focus_input_reaches_the_window_and_keeps_the_other_foreground() {
+    let _desktop = desktop_guard();
+    let log = ScratchLog::new();
+    let (_app, launched) = launch_window("gentle-view no focus test", &["--log", log.as_arg()]);
+    let id = window_id(&launched);
+    // The window the user is working in: it keeps the focus while gentle-view
+    // drives the other one.
+    let (_other, other) = launch_example("gentle-view no focus other");
+    let other_id = window_id(&other);
+    let focused = run(&["focus", &other_id]);
+    assert!(
+        focused.status.success(),
+        "focus exited with {}, stderr: {}",
+        focused.status,
+        focused.stderr
+    );
+    let other_handle: i64 = other_id.parse().expect("a window id is a number");
+    assert_eq!(
+        foreground_window(),
+        other_handle,
+        "the other window owns the focus"
+    );
+
+    let typed = run(&["type", &id, "hola", "--no-focus"]);
+    assert!(
+        typed.status.success(),
+        "type --no-focus exited with {}, stderr: {}",
+        typed.status,
+        typed.stderr
+    );
+    assert!(
+        typed.stdout.contains("delivery: post-message"),
+        "type --no-focus must report that it posted the input, got:\n{}",
+        typed.stdout
+    );
+    log.wait_for("the typed text", |log| log.characters() == "hola");
+    assert_eq!(
+        foreground_window(),
+        other_handle,
+        "typing without focus must not take the foreground"
+    );
+
+    let key = run(&["key", &id, "ctrl+shift+p", "--no-focus"]);
+    assert!(
+        key.status.success(),
+        "key --no-focus exited with {}, stderr: {}",
+        key.status,
+        key.stderr
+    );
+    log.wait_for("the chord", |log| !log.payloads("key vk=80 ").is_empty());
+    assert_eq!(
+        foreground_window(),
+        other_handle,
+        "a key without focus must not take the foreground"
+    );
+
+    let click = run(&["click", &id, "120", "90", "--no-focus"]);
+    assert!(
+        click.status.success(),
+        "click --no-focus exited with {}, stderr: {}",
+        click.status,
+        click.stderr
+    );
+    log.wait_for("the click", |log| {
+        !log.payloads("mouse down left ").is_empty()
+    });
+    assert!(
+        log.payloads("mouse down left ")
+            .contains(&"x=120 y=90".to_string()),
+        "the click must arrive at the client point it named, got:\n{}",
+        log.lines().join("\n")
+    );
+    assert_eq!(
+        foreground_window(),
+        other_handle,
+        "a click without focus must not take the foreground"
+    );
+
+    let hovered = run(&["hover", &id, "80", "60", "--no-focus"]);
+    assert!(
+        hovered.status.success(),
+        "hover --no-focus exited with {}, stderr: {}",
+        hovered.status,
+        hovered.stderr
+    );
+    log.wait_for("the hover", |log| {
+        log.payloads("mouse move ")
+            .contains(&"x=80 y=60".to_string())
+    });
+
+    let dragged = run(&["drag", &id, "30", "40", "90", "110", "--no-focus"]);
+    assert!(
+        dragged.status.success(),
+        "drag --no-focus exited with {}, stderr: {}",
+        dragged.status,
+        dragged.stderr
+    );
+    log.wait_for("the drag", |log| {
+        log.payloads("mouse down left ")
+            .contains(&"x=30 y=40".to_string())
+            && log
+                .payloads("mouse up left ")
+                .contains(&"x=90 y=110".to_string())
+    });
+
+    let scrolled = run(&["scroll", &id, "-2", "--at", "100", "100", "--no-focus"]);
+    assert!(
+        scrolled.status.success(),
+        "scroll --no-focus exited with {}, stderr: {}",
+        scrolled.status,
+        scrolled.stderr
+    );
+    log.wait_for("the wheel", |log| log.payloads("wheel dy=") == ["-240"]);
+    assert_eq!(
+        foreground_window(),
+        other_handle,
+        "input without focus must never take the foreground"
     );
 }

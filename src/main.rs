@@ -3,14 +3,17 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::thread;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use gentle_view::backend::{
-    self, CaptureArea, CaptureRequest, LaunchRequest, Rect, WindowGeometry, WindowInfo,
+    self, CaptureArea, CaptureRequest, ClickRequest, DragRequest, InputDelivery, LaunchRequest,
+    MouseButton, Point, Rect, ScrollRequest, WindowGeometry, WindowInfo,
 };
 use gentle_view::doctor::DoctorReport;
 use gentle_view::encode;
+use gentle_view::keys::parse_chords;
 use gentle_view::parse::{parse_size, parse_window_id};
 use serde::Serialize;
 
@@ -80,6 +83,133 @@ enum Command {
         #[arg(long, default_value_t = 10, value_name = "SECONDS")]
         timeout: u64,
     },
+    /// Type Unicode text into a window. A newline types Enter.
+    Type {
+        /// Window id, from `gentle-view windows`.
+        id: String,
+        /// Text to type, whatever the keyboard layout is.
+        text: String,
+        #[command(flatten)]
+        delivery: DeliveryArgs,
+    },
+    /// Press a key, a shortcut or a sequence of shortcuts.
+    Key {
+        /// Window id, from `gentle-view windows`.
+        id: String,
+        /// One chord (`ctrl+shift+p`) or a space-separated sequence
+        /// (`"ctrl+k ctrl+s"`), pressed in that order.
+        chords: String,
+        #[command(flatten)]
+        delivery: DeliveryArgs,
+    },
+    /// Click a point inside a window's client area.
+    Click {
+        /// Window id, from `gentle-view windows`.
+        id: String,
+        /// Client x, in physical pixels of a screenshot of that window.
+        #[arg(allow_negative_numbers = true)]
+        x: i32,
+        /// Client y, in physical pixels of a screenshot of that window.
+        #[arg(allow_negative_numbers = true)]
+        y: i32,
+        /// Button to press.
+        #[arg(long, value_enum, default_value = "left")]
+        button: ButtonArg,
+        /// How many press/release pairs, so `2` is a double click.
+        #[arg(long, default_value_t = 1, value_name = "N")]
+        count: u32,
+        #[command(flatten)]
+        delivery: DeliveryArgs,
+    },
+    /// Move the mouse to a point inside a window's client area.
+    Hover {
+        /// Window id, from `gentle-view windows`.
+        id: String,
+        /// Client x, in physical pixels of a screenshot of that window.
+        #[arg(allow_negative_numbers = true)]
+        x: i32,
+        /// Client y, in physical pixels of a screenshot of that window.
+        #[arg(allow_negative_numbers = true)]
+        y: i32,
+        #[command(flatten)]
+        delivery: DeliveryArgs,
+    },
+    /// Press the left button, move and release, inside a window's client area.
+    Drag {
+        /// Window id, from `gentle-view windows`.
+        id: String,
+        /// Client x where the drag starts.
+        #[arg(allow_negative_numbers = true)]
+        x1: i32,
+        /// Client y where the drag starts.
+        #[arg(allow_negative_numbers = true)]
+        y1: i32,
+        /// Client x where the drag ends.
+        #[arg(allow_negative_numbers = true)]
+        x2: i32,
+        /// Client y where the drag ends.
+        #[arg(allow_negative_numbers = true)]
+        y2: i32,
+        #[command(flatten)]
+        delivery: DeliveryArgs,
+    },
+    /// Scroll inside a window with the mouse wheel.
+    Scroll {
+        /// Window id, from `gentle-view windows`.
+        id: String,
+        /// Vertical wheel notches, positive up (away from the user).
+        #[arg(allow_negative_numbers = true)]
+        dy: i32,
+        /// Horizontal wheel notches, positive to the right.
+        #[arg(
+            long,
+            default_value_t = 0,
+            value_name = "N",
+            allow_negative_numbers = true
+        )]
+        dx: i32,
+        /// Client point to scroll at; the middle of the client area by default.
+        #[arg(long, num_args = 2, value_names = ["X", "Y"], allow_negative_numbers = true)]
+        at: Option<Vec<i32>>,
+        #[command(flatten)]
+        delivery: DeliveryArgs,
+    },
+}
+
+/// How every input command delivers its input.
+#[derive(Debug, clap::Args)]
+struct DeliveryArgs {
+    /// Post the input to the window without taking the focus (experimental).
+    #[arg(long)]
+    no_focus: bool,
+}
+
+impl DeliveryArgs {
+    fn delivery(&self) -> InputDelivery {
+        if self.no_focus {
+            InputDelivery::PostMessage
+        } else {
+            InputDelivery::Focus
+        }
+    }
+}
+
+/// Mouse button as the command line writes it.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ButtonArg {
+    Left,
+    Right,
+    Middle,
+}
+
+impl From<ButtonArg> for MouseButton {
+    fn from(button: ButtonArg) -> Self {
+        match button {
+            ButtonArg::Left => MouseButton::Left,
+            ButtonArg::Right => MouseButton::Right,
+            ButtonArg::Middle => MouseButton::Middle,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -220,6 +350,295 @@ fn run(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         }
+        Command::Type { id, text, delivery } => {
+            let handle = parse_window_id(&id)?;
+            let delivery = delivery.delivery();
+            backend
+                .type_text(handle, &text, delivery)
+                .map_err(|error| error.to_string())?;
+            print_input(
+                &InputOutput::Type {
+                    window_id: handle.0,
+                    text,
+                    delivery,
+                },
+                cli.json,
+            )
+        }
+        Command::Key {
+            id,
+            chords,
+            delivery,
+        } => {
+            let handle = parse_window_id(&id)?;
+            let parsed = parse_chords(&chords)?;
+            let delivery = delivery.delivery();
+            for (index, chord) in parsed.iter().enumerate() {
+                backend
+                    .press_key(handle, *chord, delivery)
+                    .map_err(|error| error.to_string())?;
+                // A chord can open a palette or a menu whose own widget takes
+                // the following keys, so give the app time to process one chord
+                // before the next one of the sequence arrives.
+                if index + 1 < parsed.len() {
+                    thread::sleep(CHORD_GAP);
+                }
+            }
+            let spoken = chords.split_whitespace().map(str::to_string).collect();
+            print_input(
+                &InputOutput::Key {
+                    window_id: handle.0,
+                    chords: spoken,
+                    delivery,
+                },
+                cli.json,
+            )
+        }
+        Command::Click {
+            id,
+            x,
+            y,
+            button,
+            count,
+            delivery,
+        } => {
+            let handle = parse_window_id(&id)?;
+            if count == 0 {
+                return Err("a click needs --count 1 or more".to_string());
+            }
+            let button = MouseButton::from(button);
+            let delivery = delivery.delivery();
+            backend
+                .click(&ClickRequest {
+                    window: handle,
+                    position: Point { x, y },
+                    button,
+                    count,
+                    delivery,
+                })
+                .map_err(|error| error.to_string())?;
+            print_input(
+                &InputOutput::Click {
+                    window_id: handle.0,
+                    x,
+                    y,
+                    button,
+                    count,
+                    delivery,
+                },
+                cli.json,
+            )
+        }
+        Command::Hover { id, x, y, delivery } => {
+            let handle = parse_window_id(&id)?;
+            let delivery = delivery.delivery();
+            backend
+                .hover(handle, Point { x, y }, delivery)
+                .map_err(|error| error.to_string())?;
+            print_input(
+                &InputOutput::Hover {
+                    window_id: handle.0,
+                    x,
+                    y,
+                    delivery,
+                },
+                cli.json,
+            )
+        }
+        Command::Drag {
+            id,
+            x1,
+            y1,
+            x2,
+            y2,
+            delivery,
+        } => {
+            let handle = parse_window_id(&id)?;
+            let delivery = delivery.delivery();
+            backend
+                .drag(&DragRequest {
+                    window: handle,
+                    from: Point { x: x1, y: y1 },
+                    to: Point { x: x2, y: y2 },
+                    delivery,
+                })
+                .map_err(|error| error.to_string())?;
+            print_input(
+                &InputOutput::Drag {
+                    window_id: handle.0,
+                    from: Point { x: x1, y: y1 },
+                    to: Point { x: x2, y: y2 },
+                    delivery,
+                },
+                cli.json,
+            )
+        }
+        Command::Scroll {
+            id,
+            dy,
+            dx,
+            at,
+            delivery,
+        } => {
+            let handle = parse_window_id(&id)?;
+            let at = match at.as_deref() {
+                None => None,
+                Some([x, y]) => Some(Point { x: *x, y: *y }),
+                Some(_) => return Err("--at needs two coordinates: --at <x> <y>".to_string()),
+            };
+            let delivery = delivery.delivery();
+            let scrolled = backend
+                .scroll(&ScrollRequest {
+                    window: handle,
+                    delta_x: dx,
+                    delta_y: dy,
+                    at,
+                    delivery,
+                })
+                .map_err(|error| error.to_string())?;
+            print_input(
+                &InputOutput::Scroll {
+                    window_id: handle.0,
+                    delta_x: dx,
+                    delta_y: dy,
+                    x: scrolled.x,
+                    y: scrolled.y,
+                    delivery,
+                },
+                cli.json,
+            )
+        }
+    }
+}
+
+/// How long one chord of a sequence waits for the app to process the previous
+/// one before the next arrives.
+const CHORD_GAP: Duration = Duration::from_millis(30);
+
+/// Print one input command's answer, as JSON or as text.
+fn print_input(output: &InputOutput, json: bool) -> Result<(), String> {
+    if json {
+        print_json(output)
+    } else {
+        println!("{}", output.render_text());
+        Ok(())
+    }
+}
+
+/// `type`, `key`, `click`, `hover`, `drag` and `scroll` `--json` output: one
+/// object describing the input that reached the window.
+#[derive(Debug, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum InputOutput {
+    /// Text typed into the window.
+    Type {
+        window_id: i64,
+        text: String,
+        delivery: InputDelivery,
+    },
+    /// Chords pressed, in the order they were pressed.
+    Key {
+        window_id: i64,
+        chords: Vec<String>,
+        delivery: InputDelivery,
+    },
+    /// One click, or several press/release pairs of the same button.
+    Click {
+        window_id: i64,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        count: u32,
+        delivery: InputDelivery,
+    },
+    /// Mouse moved to a point.
+    Hover {
+        window_id: i64,
+        x: i32,
+        y: i32,
+        delivery: InputDelivery,
+    },
+    /// Left button held from `from` to `to`.
+    Drag {
+        window_id: i64,
+        from: Point,
+        to: Point,
+        delivery: InputDelivery,
+    },
+    /// Wheel notches scrolled at `x`, `y`.
+    Scroll {
+        window_id: i64,
+        delta_x: i32,
+        delta_y: i32,
+        x: i32,
+        y: i32,
+        delivery: InputDelivery,
+    },
+}
+
+impl InputOutput {
+    /// Plain-text form: the same key/value lines the other commands print.
+    fn render_text(&self) -> String {
+        match self {
+            InputOutput::Type {
+                window_id,
+                text,
+                delivery,
+            } => format!("id: {window_id}\ntext: {text}\ndelivery: {delivery}"),
+            InputOutput::Key {
+                window_id,
+                chords,
+                delivery,
+            } => format!(
+                "id: {window_id}\nchords: {}\ndelivery: {delivery}",
+                chords.join(" ")
+            ),
+            InputOutput::Click {
+                window_id,
+                x,
+                y,
+                button,
+                count,
+                delivery,
+            } => format!(
+                "id: {window_id}\nx: {x}\ny: {y}\nbutton: {}\ncount: {count}\ndelivery: {delivery}",
+                render_button(*button)
+            ),
+            InputOutput::Hover {
+                window_id,
+                x,
+                y,
+                delivery,
+            } => format!("id: {window_id}\nx: {x}\ny: {y}\ndelivery: {delivery}"),
+            InputOutput::Drag {
+                window_id,
+                from,
+                to,
+                delivery,
+            } => format!(
+                "id: {window_id}\nfrom: x={} y={}\nto: x={} y={}\ndelivery: {delivery}",
+                from.x, from.y, to.x, to.y
+            ),
+            InputOutput::Scroll {
+                window_id,
+                delta_x,
+                delta_y,
+                x,
+                y,
+                delivery,
+            } => format!(
+                "id: {window_id}\ndelta_x: {delta_x}\ndelta_y: {delta_y}\nx: {x}\ny: {y}\n\
+                 delivery: {delivery}"
+            ),
+        }
+    }
+}
+
+fn render_button(button: MouseButton) -> &'static str {
+    match button {
+        MouseButton::Left => "left",
+        MouseButton::Right => "right",
+        MouseButton::Middle => "middle",
     }
 }
 

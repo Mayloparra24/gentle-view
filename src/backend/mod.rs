@@ -17,6 +17,8 @@ use serde::Serializer;
 pub mod unsupported;
 #[cfg(windows)]
 pub mod windows;
+#[cfg(windows)]
+mod windows_input;
 
 /// A rectangle in screen coordinates, in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -32,6 +34,16 @@ pub struct Rect {
 pub struct Size {
     pub width: u32,
     pub height: u32,
+}
+
+/// A point inside the client area of a window, in physical pixels: from `(0,
+/// 0)` at the top-left corner to `(width - 1, height - 1)`. These are exactly
+/// the pixels a default [`Backend::capture`] of that window shows, so an agent
+/// can point at what it saw in a screenshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
 }
 
 /// A window's outer bounds together with the size of its client area, both in
@@ -82,13 +94,104 @@ pub struct LaunchedWindow {
     pub window: WindowInfo,
 }
 
+/// The key of a [`KeyChord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    /// A virtual-key code: layout independent, so `ctrl+s` is the same physical
+    /// key on a Spanish keyboard as on a US one.
+    Virtual(u16),
+    /// A character that only the keyboard layout of the target window knows how
+    /// to produce (a punctuation character such as `/`, `,` or `ñ`); the
+    /// backend resolves it against that layout.
+    Character(char),
+}
+
 /// A key and the modifiers held with it, addressed by virtual-key code so a
 /// shortcut does not depend on the active keyboard layout (Spanish, for
 /// example).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyChord {
-    pub virtual_key: u16,
+    pub key: Key,
     pub modifiers: Modifiers,
+}
+
+/// How keyboard and mouse input reaches a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputDelivery {
+    /// Bring the window to the foreground, check that it really is, then send
+    /// real input. The backend fails instead of sending when another window
+    /// holds the foreground, so input never lands in the app the user is using.
+    #[default]
+    Focus,
+    /// Post the input messages straight to the window, without moving the
+    /// foreground window or the mouse cursor. Experimental: whether the target
+    /// app reacts depends on how it reads its input.
+    PostMessage,
+}
+
+impl fmt::Display for InputDelivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InputDelivery::Focus => f.write_str("focus"),
+            InputDelivery::PostMessage => f.write_str("post-message"),
+        }
+    }
+}
+
+/// Mouse button a click or a drag presses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+/// What [`Backend::click`] should press, where and how often.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClickRequest {
+    /// Window to click.
+    pub window: WindowHandle,
+    /// Point inside the client area, in physical pixels.
+    pub position: Point,
+    /// Button to press.
+    pub button: MouseButton,
+    /// How many press/release pairs, so `2` is a double click.
+    pub count: u32,
+    /// How the click reaches the window.
+    pub delivery: InputDelivery,
+}
+
+/// What [`Backend::drag`] should move the mouse between, with the left button
+/// held down from `from` to `to`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DragRequest {
+    /// Window to drag inside.
+    pub window: WindowHandle,
+    /// Where the drag starts, inside the client area.
+    pub from: Point,
+    /// Where the drag ends, inside the client area.
+    pub to: Point,
+    /// How the drag reaches the window.
+    pub delivery: InputDelivery,
+}
+
+/// What [`Backend::scroll`] should scroll and where.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollRequest {
+    /// Window to scroll inside.
+    pub window: WindowHandle,
+    /// Horizontal wheel notches, positive to the right.
+    pub delta_x: i32,
+    /// Vertical wheel notches, positive up (away from the user).
+    pub delta_y: i32,
+    /// Point inside the client area to scroll at; the middle of the client area
+    /// when absent.
+    pub at: Option<Point>,
+    /// How the scroll reaches the window.
+    pub delivery: InputDelivery,
 }
 
 /// Modifiers held down together with a [`KeyChord`].
@@ -335,17 +438,30 @@ pub trait Backend {
     /// the caller, which is how the future MCP server reuses this call.
     fn capture(&self, request: &CaptureRequest) -> Result<Capture>;
 
-    /// Type Unicode text into a window.
-    fn type_text(&self, window: WindowHandle, text: &str) -> Result<()>;
+    /// Type Unicode text into a window. A newline types Enter.
+    fn type_text(&self, window: WindowHandle, text: &str, delivery: InputDelivery) -> Result<()>;
 
-    /// Press one key or chord.
-    fn press_key(&self, window: WindowHandle, chord: KeyChord) -> Result<()>;
+    /// Press one key or chord, and nothing else: a sequence of chords is one
+    /// call per chord, in order.
+    fn press_key(
+        &self,
+        window: WindowHandle,
+        chord: KeyChord,
+        delivery: InputDelivery,
+    ) -> Result<()>;
 
     /// Click a point inside a window's client area, in physical pixels.
-    fn click(&self, window: WindowHandle, x: i32, y: i32) -> Result<()>;
+    fn click(&self, request: &ClickRequest) -> Result<()>;
 
-    /// Scroll inside a window.
-    fn scroll(&self, window: WindowHandle, delta_x: i32, delta_y: i32) -> Result<()>;
+    /// Move the mouse to a point inside a window's client area.
+    fn hover(&self, window: WindowHandle, position: Point, delivery: InputDelivery) -> Result<()>;
+
+    /// Press the left button, move, release, inside a window's client area.
+    fn drag(&self, request: &DragRequest) -> Result<()>;
+
+    /// Scroll inside a window and return the client point it scrolled at, which
+    /// is the middle of the client area when the request names none.
+    fn scroll(&self, request: &ScrollRequest) -> Result<Point>;
 
     /// Read the accessibility tree of a window.
     fn accessibility_tree(&self, window: WindowHandle) -> Result<AccessibilityNode>;
