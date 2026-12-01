@@ -14,6 +14,12 @@ it is an ordinary app that depends on GPUI from zed at the revision that brought
 AccessKit in, and it annotates every widget with a role and a name so that a
 screenshot and an accessibility tree can show what arrived.
 
+A second app was driven the same way afterwards: the real `gentle-shell-gpui`
+release build this feature exists for, reported under
+[Real app: gentle-shell-gpui](#real-app-gentle-shell-gpui). The per-capability
+results below are the fixture's; the real app's are in that section, because its
+tree is far less complete and the difference decides how a scenario is written.
+
 > Locked session and monitor off (log entry L15) could not be tested by an agent:
 > a locked session cannot be unlocked from inside it, and turning the monitor off
 > takes the screen away from the person running the machine. Both are written up
@@ -87,7 +93,10 @@ title bar of its own.** `--frame` captured it (icon, title, minimize, maximize,
 close) and the default capture did not, so the earlier assumption that a GPUI
 window draws its own title bar inside the client area is wrong for
 `1d029c5`: a client-area screenshot of a GPUI app is the app's content and
-nothing else, which is exactly what a base-vs-head comparison wants.
+nothing else, which is exactly what a base-vs-head comparison wants. That holds
+for the window options this fixture asks for, not for GPUI in general:
+`gentle-shell-gpui`, below, is an undecorated window whose client area contains
+the title bar the app draws itself.
 
 ### Occlusion
 
@@ -250,6 +259,103 @@ exposes it as the Invoke pattern, so an element can be pressed with no mouse, no
 cursor, no foreground window and no focus. On a GPUI app that is the tool's most
 reliable way to act on a widget.
 
+## Real app: gentle-shell-gpui
+
+The second app under test is the one this feature exists for:
+`gentle-shell-gpui`, an unmodified release build from 2026-11-28 on
+`gpui-pre 0.3.11` with `gpui-kit 0.9.0` and `accesskit` in its `Cargo.lock`.
+Nothing in it was built, patched or rebuilt for this run, which is the whole point
+of S2: the shipped binary was driven from the outside.
+
+Isolation is the caller's job, not `gentle-view`'s (S10). The app was started
+with `GENTLE_SHELL_GPUI_DATA_DIR` pointing at a temporary directory and with an
+empty working folder — its own documented isolated-testing method — so it opened
+a window instead of handing the request to the installed copy. The installed app
+was left running and untouched.
+
+An independent verifier ran this on 2026-11-30, on the same machine as the rest
+of this report. Its screenshots were kept outside the repository and their paths
+were not recorded, so unlike the fixture runs they are not listed under
+[evidence files](#evidence-files).
+
+| Capability | Result on the real app |
+|---|---|
+| `launch --json --timeout 60` | **works**: exit 0, the app's own pid, window title `Gentle Shell` |
+| `windows --pid` | **works**: exactly that one window, so the installed copy took no part |
+| `resize 1280x800` | **works**: `client_size: 1280x800`, window bounds 1298x809 around it |
+| `screenshot` | **works**: 1280x800 PNG of the welcome screen with `You're ready.` visible, the app's own title bar inside it, and its glass/translucent background captured correctly |
+| `screenshot --frame` | **works**: 1282x801 PNG |
+| `tree --depth 8` | **partial**: 17 nodes on the welcome screen and 15 on the main UI, `truncated: false`, but large parts of the UI are not in it (below) |
+| `find` + `invoke` | **works for a named button**: `button[name="Continue"]` matched and invoking it replaced the welcome screen with the main UI, confirmed on a later screenshot |
+| `focus` + `key ctrl+b` | **works**: the app's `ToggleSidebar` shortcut hid the sidebar, confirmed on a screenshot and in the tree |
+| `type`, `scroll`, `--no-focus`, `click --selector` | **not run** on the real app (reasons below) |
+
+The 18x9 gap between the 1298x809 window bounds and the 1280x800 client area is
+an invisible OS frame, and it costs the frame capture only 2x1 px. This app runs
+undecorated and draws a title bar of its own as the first row of its client area.
+
+### What the tree exposes, and what it does not
+
+The tree finds the window and the buttons that have a name, and stops at almost
+everything else. Present:
+
+- `Window "Gentle Shell"` with `class=Zed::Window`, a `TitleBar` and a
+  `MenuBar "Sistema"`.
+- `Button "Open agent"`, `Button "Check again"` and `Button "Continue"`.
+- Six or seven `Button`s carrying the role and no name at all: the icon buttons.
+- `Minimizar`, `Maximizar` and `Cerrar`, reported `offscreen 0x0` — the operating
+  system's title-bar buttons, not the ones this app draws.
+
+Absent:
+
+- The window controls the app draws in its own title bar (minimize, maximize,
+  close): they are painted, not exposed, and the offscreen OS ones take their
+  place in the tree.
+- The workspace tab, `Update` and the bell.
+- The `Search files` input, and the Files and Git tabs.
+- Every plain text label on the screen.
+
+Where a named element exists its bounds agree with the screenshot: `Continue` is
+at 1118,725 with size 112x40 in both the tree and the PNG. A tree bound is
+therefore a usable click target, and a coordinate read off a screenshot can be
+checked against the tree before it is used.
+
+What that means for selectors: `find 'button[name="X"]'` and `invoke` work on the
+buttons that have a name, and nothing else on this app is reachable by role and
+name today. An icon button matches `button` but no selector that names it,
+several of them match the same role-only selector, and tabs, inputs and text
+cannot be selected at all. Those interactions have to go through screenshot
+coordinates until the app annotates them.
+
+### The client area and the app's own title bar
+
+The fixture uses the operating system's title bar: an 800x600 client area inside
+an 818x647 frame, with `--frame` as the only capture that shows the chrome.
+`gentle-shell-gpui` is the other case: a 1280x800 client area inside 1298x809
+bounds with an invisible OS frame, and a title bar the app draws itself inside
+the client area — workspace tab, `+`, `Update`, bell, gear, sidebar toggle and its
+own min/max/close.
+
+Two consequences for the tool's users:
+
+- A client-area screenshot of an undecorated app contains its title bar, so a
+  base-vs-head comparison cannot assume chrome-free content. There is no OS chrome
+  to recover either: `--frame` measured 1282x801, two pixels wider and one pixel
+  taller than the client area, against the fixture's 818x647 frame around
+  800x600.
+- That drawn chrome is not in the accessibility tree, so the controls inside it
+  are coordinate targets only.
+
+### Not run on the real app
+
+- `type`: no field that accepts text is exposed by the tree, so there was nothing
+  safe to type into. `type` on a GPUI app has to be aimed at a field the app
+  exposes and holds focus in, which this app does not offer today.
+- `click --selector`: no named element was a safe target.
+- `--no-focus` and `scroll`: not tried. Their GPUI behaviour is known from the
+  fixture (`--no-focus` carries text and clicks, not chords); nothing here
+  contradicts it, and nothing here confirms it on the real app either.
+
 ## Known limitations
 
 - **`key --no-focus` cannot press a chord on GPUI.** It reports success and leaks
@@ -270,6 +376,13 @@ reliable way to act on a widget.
   base-vs-head comparison should tolerate it, or crop it.
 - Multi-monitor and mixed-DPI behaviour was not measured: this machine has a
   single 125% monitor.
+- **A real app's tree can cover only part of its UI.** `gentle-shell-gpui`
+  exposes its named buttons but not its icon buttons (no name), its tabs, its
+  `Search files` input or any text, so selectors reach a fraction of it and the
+  rest needs screenshot coordinates.
+- **A custom title bar inside the client area is not exposed.** The fixture puts
+  its title bar in the OS frame; the real app draws one and its window controls
+  are not accessible elements, so they are clicked by coordinate.
 
 ## Pending manual checks
 
@@ -320,8 +433,10 @@ whether `screenshot` returned a frame or an error.
 1. Keep Windows Graphics Capture and the client-area crop as they are: exact
    size, content only, correct while covered and while not foreground.
 2. Prefer `invoke` and `click --selector` over raw coordinates for acting on a
-   GPUI widget: the tree is complete on a GPUI build with AccessKit, and `invoke`
-   needs neither focus nor a cursor.
+   GPUI widget **that has a name**: `invoke` needs neither focus nor a cursor, and
+   the tree is complete on a GPUI build that annotates its widgets. How far that
+   reaches is the app's choice: the fixture annotates every widget, the real app
+   only some (see [Real app: gentle-shell-gpui](#real-app-gentle-shell-gpui)).
 3. Document, and eventually enforce, the focus rule: a scenario should click the
    field it types into, because a GPUI app moves focus itself.
 4. Treat `--no-focus` as type-and-click only. For shortcuts the default delivery
@@ -330,6 +445,14 @@ whether `screenshot` returned a frame or an error.
    differing pixels along the captured bottom edge.
 6. Run the pending locked-session and monitor-off checks before promising an agent
    that it can keep reviewing while the machine is locked.
+7. Write a real-app scenario as a mix, and say so in its steps: selectors and
+   `invoke` for named buttons, screenshot coordinates for icon buttons, tabs,
+   inputs and title-bar controls, and a screenshot after each coordinate step as
+   the only proof that it landed on the intended widget.
+8. Ask the target apps for accessibility, starting with `gentle-shell-gpui`:
+   accessible names and roles on icon buttons, tabs, inputs and text, plus stable
+   automation ids, is the one change that moves most of a real app from
+   coordinates to selectors.
 
 ## Evidence files
 
