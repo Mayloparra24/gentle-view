@@ -7,7 +7,8 @@
 
 use std::error;
 use std::fmt;
-use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Serialize;
 use serde::Serializer;
@@ -33,6 +34,14 @@ pub struct Size {
     pub height: u32,
 }
 
+/// A window's outer bounds together with the size of its client area, both in
+/// physical pixels. `resize` works on the client area, so it reports both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct WindowGeometry {
+    pub bounds: Rect,
+    pub client_size: Size,
+}
+
 /// Native window handle: an `HWND` on Windows, an X11 window id later on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct WindowHandle(pub i64);
@@ -40,10 +49,37 @@ pub struct WindowHandle(pub i64);
 /// A top-level window owned by a running process or app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WindowInfo {
+    /// Native handle, printed as a decimal integer named `id`.
+    #[serde(rename = "id")]
     pub handle: WindowHandle,
+    /// Process that owns the window.
     pub pid: u32,
+    /// File name of the executable behind `pid`, empty when it cannot be read.
+    pub process_name: String,
+    /// Window title as the app set it, empty for windows without one.
     pub title: String,
+    /// Outer bounds in screen coordinates.
     pub bounds: Rect,
+}
+
+/// What `launch` should start and how long it may take to open a window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchRequest {
+    /// Executable to start.
+    pub executable: PathBuf,
+    /// Arguments passed to it.
+    pub args: Vec<String>,
+    /// How long to wait for the first window before giving up.
+    pub timeout: Duration,
+}
+
+/// What `launch` found: the process it started and the window that appeared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LaunchedWindow {
+    /// Process id `launch` started; the window may belong to a descendant.
+    pub pid: u32,
+    /// First visible top-level window the process or a descendant opened.
+    pub window: WindowInfo,
 }
 
 /// A key and the modifiers held with it, addressed by virtual-key code so a
@@ -86,6 +122,7 @@ pub struct AccessibilityNode {
 pub enum Capability {
     WindowListing,
     Launch,
+    WindowControl,
     Capture,
     Input,
     Accessibility,
@@ -93,9 +130,10 @@ pub enum Capability {
 
 impl Capability {
     /// Every capability, in the order `doctor` prints them.
-    pub const ALL: [Capability; 5] = [
+    pub const ALL: [Capability; 6] = [
         Capability::WindowListing,
         Capability::Launch,
+        Capability::WindowControl,
         Capability::Capture,
         Capability::Input,
         Capability::Accessibility,
@@ -106,6 +144,7 @@ impl Capability {
         match self {
             Capability::WindowListing => "window_listing",
             Capability::Launch => "launch",
+            Capability::WindowControl => "window_control",
             Capability::Capture => "capture",
             Capability::Input => "input",
             Capability::Accessibility => "accessibility",
@@ -117,6 +156,7 @@ impl Capability {
         match self {
             Capability::WindowListing => "window listing",
             Capability::Launch => "launch",
+            Capability::WindowControl => "focus/resize",
             Capability::Capture => "capture",
             Capability::Input => "input",
             Capability::Accessibility => "accessibility",
@@ -134,6 +174,8 @@ impl Serialize for Capability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityStatus {
+    /// The backend implements the capability.
+    Implemented,
     /// The backend method exists but still returns [`Error::NotImplemented`].
     NotImplementedYet,
 }
@@ -141,6 +183,7 @@ pub enum CapabilityStatus {
 impl fmt::Display for CapabilityStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            CapabilityStatus::Implemented => f.write_str("implemented"),
             CapabilityStatus::NotImplementedYet => f.write_str("not implemented yet"),
         }
     }
@@ -153,6 +196,9 @@ pub enum Error {
     NotImplemented(&'static str),
     /// This OS has no backend; only Windows is supported so far.
     UnsupportedPlatform(&'static str),
+    /// The OS refused or could not do what was asked. The message is complete
+    /// enough to show the user as it is.
+    Failed(String),
 }
 
 impl fmt::Display for Error {
@@ -165,6 +211,7 @@ impl fmt::Display for Error {
                     "unsupported platform: {platform} (only Windows is supported so far)"
                 )
             }
+            Error::Failed(message) => f.write_str(message),
         }
     }
 }
@@ -192,14 +239,17 @@ pub trait Backend {
     /// Find one window by title, process name or handle.
     fn find_window(&self, selector: &str) -> Result<WindowInfo>;
 
-    /// Start an executable and return the window it opens.
-    fn launch(&self, executable: &Path, args: &[String]) -> Result<WindowInfo>;
+    /// Start an executable and return the first window it, or a process it
+    /// started, opens. The app keeps running after this call returns.
+    fn launch(&self, request: &LaunchRequest) -> Result<LaunchedWindow>;
 
-    /// Bring a window to the foreground.
+    /// Bring a window to the foreground. It fails instead of claiming success
+    /// when the OS keeps another window in the foreground.
     fn focus(&self, window: WindowHandle) -> Result<()>;
 
-    /// Resize a window.
-    fn resize(&self, window: WindowHandle, size: Size) -> Result<()>;
+    /// Resize a window so its client area is exactly `size`, and report the
+    /// geometry it ended up with.
+    fn resize(&self, window: WindowHandle, size: Size) -> Result<WindowGeometry>;
 
     /// Capture a window as an image.
     fn capture(&self, window: WindowHandle) -> Result<Image>;

@@ -17,11 +17,14 @@ today; everything else is on the [roadmap](#roadmap).
 | `gentle-view --version` | Print the version |
 | `gentle-view --help` | Print the available commands |
 | `gentle-view doctor` / `doctor --json` | Report the OS, the CPU architecture, the active OS backend and the status of each capability |
+| `gentle-view windows` | List the visible top-level windows with their id, pid, process name, title and bounds |
+| `gentle-view launch` | Start a program and print the first window it opens |
+| `gentle-view focus` | Bring a window to the foreground |
+| `gentle-view resize` | Set the client area of a window to an exact size |
 
-Window listing, launching, screenshots, typing, clicks and the accessibility tree
-are defined in the code but not implemented yet: `doctor` reports them as
-`not implemented yet` and every backend call returns an error instead of
-pretending to work.
+Screenshots, typing, clicks and the accessibility tree are defined in the code but
+not implemented yet: `doctor` reports them as `not implemented yet` and those
+backend calls return an error instead of pretending to work.
 
 ## Requirements
 
@@ -126,8 +129,9 @@ on this machine. Follow these steps in order and do not skip any.
    - Run: `gentle-view doctor --json`
      Expected: one JSON object with the keys `os`, `arch`, `backend` and
      `capabilities`. On Windows, `os` is "windows" and `backend` is "windows".
-     Every capability currently reports "not_implemented_yet"; that is expected
-     for this early version and is not an install failure.
+     Every other capability reports "not_implemented_yet"; that is expected for
+     this early version and is not an install failure. `window_listing`,
+     `launch` and `window_control` report "implemented".
 
 6. If step 4 failed because the linker is missing (`link.exe not found` or any
    other linker error), install the Visual Studio C++ build tools, open a NEW
@@ -146,8 +150,8 @@ on this machine. Follow these steps in order and do not skip any.
 
 ## Usage
 
-Every command accepts the global `--json` flag, which prints one JSON object per
-invocation so an agent can parse the result.
+Every command accepts the global `--json` flag, which prints the answer as JSON
+(one object, or one array for `windows`) so an agent can parse the result.
 
 ```bash
 # What platform is this, and what does the backend support?
@@ -165,8 +169,9 @@ os: windows
 arch: x86_64
 backend: windows
 capabilities:
-  window listing: not implemented yet
-  launch: not implemented yet
+  window listing: implemented
+  launch: implemented
+  focus/resize: implemented
   capture: not implemented yet
   input: not implemented yet
   accessibility: not implemented yet
@@ -174,24 +179,108 @@ capabilities:
 
 Exit codes: `0` on success, non-zero with a message on stderr on error.
 
+### Every coordinate and size is a physical pixel
+
+At start `gentle-view` marks itself per-monitor DPI aware (v2), so neither
+Windows nor the tool scales the numbers it prints or accepts: a window on a
+150%-scaled monitor reports the same coordinates and sizes a screenshot of it
+would have. That is what makes `resize` reproducible across machines.
+
+### List the windows
+
+```bash
+gentle-view windows                     # every visible top-level window
+gentle-view windows --json              # the same as a JSON array
+gentle-view windows --pid 8123          # only windows of that process
+gentle-view windows --title gentle      # only titles containing "gentle"
+```
+
+`--title` is a case-insensitive substring match, and both filters can be
+combined. Hidden windows and windows Windows cloaked (another virtual desktop, a
+suspended app) are not listed. Text output is one block per window:
+
+```text
+id: 131072
+pid: 8123
+process_name: notepad.exe
+title: Untitled - Notepad
+bounds: x=120 y=140 width=800 height=600
+```
+
+The `id` is the native window handle as a decimal integer; every other command
+addresses a window by it.
+
+### Start an app
+
+```bash
+gentle-view launch -- notepad.exe
+gentle-view launch --timeout 40 -- "C:\path\to\app.exe" --some-flag
+gentle-view launch --json -- notepad.exe
+```
+
+`launch` starts the program, waits until a visible top-level window belonging to
+that process **or to one of the processes it started** appears, and prints it in
+the same shape as `windows`, plus the pid of the process it started. The default
+wait is 20 seconds; `--timeout` changes it. A program that cannot be started, or
+that opens no window in time, exits non-zero with the reason on stderr.
+
+That is why the started pid and the pid inside the window block can differ: an
+app that hands its window to another process (Notepad starts, then the real
+Notepad opens the window) reports them apart. Address the window by its `id`, or
+look it up with `windows --pid <pid of the window>`.
+
+The app keeps running after `gentle-view` exits, so the window it printed stays
+available for the next commands. The tool does not change the environment of the
+app: it inherits the one of the `gentle-view` process, so an agent that needs a
+throwaway config directory sets the variables (`APPDATA`, `HOME`, …) before it
+runs `gentle-view`, and the app inherits them.
+
+### Drive a window
+
+```bash
+# Find an app that is already running, or start one and use the id it printed
+gentle-view windows --title gentle
+gentle-view focus 131072
+gentle-view resize 131072 1280x720
+```
+
+`focus` brings the window to the foreground. Windows only lets the foreground
+process raise a window (`ForegroundLockTimeout`), so `focus` uses the standard
+input-attachment workaround and then **verifies** `GetForegroundWindow`: when
+Windows keeps another window in the foreground it exits non-zero and says so
+instead of claiming success. Clicking the app once and retrying is the usual
+fix.
+
+`resize` sets the **client area** — the part you can screenshot, without the
+title bar and borders — to exactly `<width>x<height>` physical pixels, then
+prints the geometry it ended up with:
+
+```text
+id: 131072
+bounds: x=120 y=140 width=816 height=639
+client_size: 800x600
+```
+
+The window manager can refuse a size (a window larger than the screen, or one
+with a fixed size); `resize` then exits non-zero and reports the client size the
+window actually kept, so a later screenshot is never silently the wrong size.
+
 ## Roadmap
 
 Windows, in order:
 
-1. `windows` (list windows), `launch` (start a binary with an isolated config
-   directory and print its window), `focus`, `resize`.
-2. `screenshot`: capture a window to a PNG file with Windows Graphics Capture.
-3. Input: `type` (Unicode text), `key` (shortcuts and chords by virtual key, so
+1. `screenshot`: capture a window to a PNG file with Windows Graphics Capture.
+2. Input: `type` (Unicode text), `key` (shortcuts and chords by virtual key, so
    a Spanish keyboard layout does not get in the way), `click`, `scroll`, and an
    experimental focus-free mode that posts messages to the window.
-4. `tree`: read the UI Automation accessibility tree, and click elements by
+3. `tree`: read the UI Automation accessibility tree, and click elements by
    selector instead of by pixel.
 
 After that:
 
-5. MCP server on top of the same core, so an agent gets the commands as tools.
-6. Scenarios and a base-vs-head visual diff for PR review.
-7. Linux (X11) and then macOS, behind the same `Backend` trait.
+4. MCP server on top of the same core, so an agent gets the commands as tools.
+5. Scenarios and a base-vs-head visual diff for PR review.
+6. Linux (X11) and then macOS, behind the same `Backend` trait.
 
 ## License
 

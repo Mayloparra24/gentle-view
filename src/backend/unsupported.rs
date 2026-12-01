@@ -4,10 +4,9 @@
 //! panic or a confusing Win32 error, so `gentle-view doctor` stays honest on
 //! Linux and macOS until those backends exist.
 
-use std::path::Path;
-
 use super::{
-    AccessibilityNode, Backend, Error, Image, KeyChord, Result, Size, WindowHandle, WindowInfo,
+    AccessibilityNode, Backend, Error, Image, KeyChord, LaunchRequest, LaunchedWindow, Result,
+    Size, WindowGeometry, WindowHandle, WindowInfo,
 };
 
 /// Backend used when no platform backend exists for the current OS.
@@ -27,7 +26,7 @@ impl Backend for UnsupportedBackend {
         unsupported()
     }
 
-    fn launch(&self, _executable: &Path, _args: &[String]) -> Result<WindowInfo> {
+    fn launch(&self, _request: &LaunchRequest) -> Result<LaunchedWindow> {
         unsupported()
     }
 
@@ -35,7 +34,7 @@ impl Backend for UnsupportedBackend {
         unsupported()
     }
 
-    fn resize(&self, _window: WindowHandle, _size: Size) -> Result<()> {
+    fn resize(&self, _window: WindowHandle, _size: Size) -> Result<WindowGeometry> {
         unsupported()
     }
 

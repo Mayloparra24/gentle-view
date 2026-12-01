@@ -7,9 +7,10 @@ use predicates::prelude::*;
 use serde_json::Value;
 
 /// Capabilities `doctor` reports, as they appear in the plain-text output.
-const CAPABILITIES: [&str; 5] = [
+const CAPABILITIES: [&str; 6] = [
     "window listing",
     "launch",
+    "focus/resize",
     "capture",
     "input",
     "accessibility",
@@ -163,5 +164,142 @@ fn unknown_subcommand_exits_non_zero_with_a_message_on_stderr() {
     assert!(
         predicate::str::is_empty().not().eval(&stderr(&output)),
         "an unknown subcommand must explain itself on stderr"
+    );
+}
+
+#[test]
+fn doctor_reports_window_commands_as_implemented_and_the_rest_as_not_implemented() {
+    let output = run(&["doctor"]);
+
+    assert!(
+        output.status.success(),
+        "doctor exited with {}, stderr: {}",
+        output.status,
+        stderr(&output)
+    );
+
+    let text = stdout(&output);
+    for capability in ["window listing", "launch", "focus/resize"] {
+        assert!(
+            text.contains(&format!("  {capability}: implemented")),
+            "doctor must report {capability} as implemented, got:\n{text}"
+        );
+    }
+    for capability in ["capture", "input", "accessibility"] {
+        assert!(
+            text.contains(&format!("  {capability}: not implemented yet")),
+            "doctor must keep {capability} as not implemented yet, got:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn doctor_json_reports_the_status_of_every_capability() {
+    let output = run(&["doctor", "--json"]);
+
+    assert!(
+        output.status.success(),
+        "doctor --json exited with {}, stderr: {}",
+        output.status,
+        stderr(&output)
+    );
+
+    let text = stdout(&output);
+    let report: Value = serde_json::from_str(text.trim())
+        .unwrap_or_else(|error| panic!("doctor --json printed invalid JSON: {error}\n{text}"));
+    let capabilities = report["capabilities"]
+        .as_array()
+        .unwrap_or_else(|| panic!("capabilities must be a JSON array, got:\n{text}"));
+
+    let status = |name: &str| -> String {
+        capabilities
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap_or_else(|| panic!("doctor --json has no {name} capability, got:\n{text}"))["status"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the status must be a string, got:\n{text}"))
+            .to_string()
+    };
+
+    for name in ["window_listing", "launch", "window_control"] {
+        assert_eq!(status(name), "implemented", "{name} must be implemented");
+    }
+    for name in ["capture", "input", "accessibility"] {
+        assert_eq!(
+            status(name),
+            "not_implemented_yet",
+            "{name} must stay not implemented yet"
+        );
+    }
+}
+
+#[test]
+fn help_lists_every_window_command() {
+    let output = run(&["--help"]);
+
+    assert!(
+        output.status.success(),
+        "--help exited with {}, stderr: {}",
+        output.status,
+        stderr(&output)
+    );
+
+    let text = stdout(&output);
+    for command in ["windows", "launch", "focus", "resize"] {
+        assert!(
+            text.contains(command),
+            "--help must document the {command} command, got:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn resize_rejects_a_size_without_the_width_x_height_shape() {
+    let output = run(&["resize", "123", "640"]);
+
+    assert!(!output.status.success(), "an invalid size must fail");
+    assert!(
+        stderr(&output).contains("expected <width>x<height>"),
+        "resize must explain the expected shape, got stderr:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn resize_rejects_a_zero_client_size() {
+    let output = run(&["resize", "123", "0x480"]);
+
+    assert!(!output.status.success(), "a zero height must fail");
+    assert!(
+        stderr(&output).contains("positive integers"),
+        "resize must explain that width and height must be positive, got stderr:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn focus_rejects_a_window_id_that_is_not_a_number() {
+    let output = run(&["focus", "abc"]);
+
+    assert!(!output.status.success(), "an invalid window id must fail");
+    assert!(
+        stderr(&output).contains("expected the decimal window id"),
+        "focus must explain which id it accepts, got stderr:\n{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn launch_reports_a_program_it_cannot_start() {
+    let output = run(&["launch", "--timeout", "1", "--", "no-such-program-4f1d.exe"]);
+
+    assert!(
+        !output.status.success(),
+        "a program that cannot start must fail"
+    );
+    assert!(
+        stderr(&output).contains("cannot start no-such-program-4f1d.exe"),
+        "launch must say which program it could not start, got stderr:\n{}",
+        stderr(&output)
     );
 }
