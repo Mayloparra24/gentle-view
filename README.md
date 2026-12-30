@@ -366,7 +366,7 @@ The tools are the commands, with the same arguments and the same window ids:
 
 Every coordinate and size is the same physical pixel of a screenshot of the
 window's client area, exactly as in the command line. The input tools also take
-`no_focus` for the post-message delivery described below, and `screenshot` takes
+`no_focus` for the background delivery described below, and `screenshot` takes
 `frame` for the whole window and `save_path` to also write the PNG where you can
 open it later.
 
@@ -638,15 +638,52 @@ have arrived; a drag still attempts to release the button it pressed.
 change between them, and Windows may deliver input to another app. Leave the
 desktop alone while commands run.
 
-`--no-focus` (experimental) is the alternative: it posts the input messages
-(`WM_KEYDOWN`, `WM_KEYUP`, `WM_CHAR`, `WM_MOUSE*`, `WM_MOUSEWHEEL`) straight to
-the window, so the foreground window, the mouse cursor and your own input stay
-where they are. Whether an app reacts depends on how it reads its input —
-keyboard state read with `GetKeyState` does not move, for example. Measured on a
-real GPUI app (see [`docs/spikes/windows.md`](docs/spikes/windows.md)): `type`
-and mouse clicks arrive, and **a shortcut does not** — GPUI reads the modifiers
-with `GetKeyState`, so `ctrl+s` posted this way leaks an `s` into the app instead
-of firing the binding. Prefer the default delivery whenever a chord is involved.
+With `--no-focus` (experimental), typing and pointer commands still post
+messages directly to the window. Whether an app reacts depends on how it reads
+input. Posted keys cannot reliably simulate held modifiers: a GPUI app may
+insert a bare letter instead of firing a binding.
+
+**Background `key` accepts only one Ctrl+A on an explicit native Windows Edit
+HWND.** MCP `press_keys` takes that same decimal handle as `window_id`, with
+`"chords": "ctrl+a", "no_focus": true`. Use the control itself, not its parent
+from `windows` or `list_windows`. We never infer an inactive window's focused
+child. Other keys, sequences, GPUI targets and RichEdit controls are rejected
+without sending keys or falling back to foreground input.
+
+Success (`delivery: edit-select-all`) means Windows reported a full selection
+after `EM_SETSEL`, not that an app shortcut ran. The check compares `EM_GETSEL`
+with the text length without reading the text. Empty fields and lengths above
+65,535 UTF-16 units cannot be verified this way and are rejected. A timeout or
+failed verification is an error; the selection may already have changed.
+
+**Two-window check** (PowerShell, interactive Windows desktop). Build the CLI
+and fixture with `cargo build --bins --examples`. Run this block together and
+leave the desktop alone until it finishes:
+
+```powershell
+Add-Type -Name Controls -Namespace Demo -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern System.IntPtr GetDlgItem(System.IntPtr parent, int id);
+'@
+$gv = ".\target\debug\gentle-view.exe"
+$fixture = ".\target\debug\examples\test_window.exe"
+$back = (& $gv launch --json -- $fixture --controls Behind | ConvertFrom-Json).window.id
+$edit = [Demo.Controls]::GetDlgItem([IntPtr]$back, 1003).ToInt64()
+if (!$edit) { throw "No Edit control" }
+& $gv click $back 50 55
+& $gv type $back behind
+$front = (& $gv launch --json -- $fixture --controls Front | ConvertFrom-Json).window.id
+& $gv click $front 50 55
+& $gv type $front front
+& $gv key $edit ctrl+a --no-focus
+& $gv key $edit ctrl+shift+p --no-focus  # unsupported, no p
+```
+
+Front should still have the caret and contain `front`. The inactive selection
+may be hidden. To check both controls' text and selection, keyboard focus,
+cursor and modifiers programmatically through both CLI and MCP, run
+`cargo test --test desktop desktop_no_focus_select_all`. Close the manual
+fixtures when done.
 
 ### Read the accessibility tree and act on an element
 

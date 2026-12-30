@@ -479,6 +479,26 @@ fn screenshot_reports_a_window_id_that_does_not_exist() {
 }
 
 #[test]
+fn background_key_rejects_unsupported_input_before_window_lookup() {
+    for chords in [
+        "a",
+        "ctrl+shift+p",
+        "ctrl+shift+a",
+        "ctrl+alt+a",
+        "win+ctrl+a",
+        "ctrl+a ctrl+a",
+    ] {
+        let output = run(&["key", "1", chords, "--no-focus"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            stderr(&output),
+            "gentle-view: unsupported background shortcut: only a single Ctrl+A on a native Windows Edit HWND is supported\n"
+        );
+    }
+}
+
+#[test]
 fn key_rejects_an_unknown_key_name_and_lists_the_valid_ones() {
     let output = run(&["key", "123", "ctrl+foo"]);
 

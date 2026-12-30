@@ -229,6 +229,22 @@ fn mcp_a_window_id_the_cli_rejects_is_a_tool_error_with_the_same_message() {
 }
 
 #[test]
+fn mcp_background_shortcuts_fail_before_window_lookup() {
+    let mut client = McpClient::start();
+    for chords in ["ctrl+shift+p", "ctrl+a enter"] {
+        let result = client.call_tool(
+            "press_keys",
+            json!({"window_id": 1, "chords": chords, "no_focus": true}),
+        );
+        assert_eq!(result["isError"], true);
+        assert_eq!(
+            text_of(&result),
+            "unsupported background shortcut: only a single Ctrl+A on a native Windows Edit HWND is supported"
+        );
+    }
+}
+
+#[test]
 fn mcp_an_unknown_key_is_a_tool_error_with_the_list_of_valid_ones() {
     let mut client = McpClient::start();
 

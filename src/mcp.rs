@@ -123,12 +123,12 @@ struct TypeTextArgs {
 /// Arguments of `press_keys`.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct PressKeysArgs {
-    /// Window id, the decimal number `list_windows` reports as `id`.
+    /// Window id; for no_focus, the native Windows Edit HWND itself.
     window_id: i64,
     /// One chord (`ctrl+shift+p`) or a space-separated sequence
     /// (`"ctrl+k ctrl+s"`), pressed in that order.
     chords: String,
-    /// Post the input to the window instead of taking the focus (experimental).
+    /// Only a single Ctrl+A: select all in a native Edit without taking focus.
     #[serde(default)]
     no_focus: bool,
 }
@@ -440,13 +440,19 @@ impl GentleViewServer {
         description = "Press a key, a shortcut (`ctrl+shift+p`) or a sequence of shortcuts \
                        (`\"ctrl+k ctrl+s\"`) by virtual key, so the chord is the same physical key \
                        on any keyboard layout. An unknown key name fails with the list of valid \
-                       ones."
+                       ones. With no_focus, only Ctrl+A on an explicit native Windows Edit HWND is supported."
     )]
     fn press_keys(&self, Parameters(args): Parameters<PressKeysArgs>) -> Result<String, String> {
         let window = handle(args.window_id)?;
         let delivery = delivery(args.no_focus);
         let chords = parse_chords(&args.chords)?;
         press_chords(self.backend.as_ref(), window, &chords, delivery)?;
+        if args.no_focus {
+            return Ok(format!(
+                "selected all in Edit {} (delivery: edit-select-all)\n",
+                window.0
+            ));
+        }
         Ok(format!(
             "pressed {} into window {} (delivery: {delivery})\n",
             args.chords

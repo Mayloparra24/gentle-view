@@ -1203,13 +1203,9 @@ fn desktop_no_focus_input_reaches_the_window_and_keeps_the_other_foreground() {
     );
 
     let key = run(&["key", &id, "ctrl+shift+p", "--no-focus"]);
-    assert!(
-        key.status.success(),
-        "key --no-focus exited with {}, stderr: {}",
-        key.status,
-        key.stderr
-    );
-    log.wait_for("the chord", |log| !log.payloads("key vk=80 ").is_empty());
+    assert_eq!(key.status.code(), Some(1));
+    assert!(key.stdout.is_empty());
+    assert!(key.stderr.contains("unsupported background shortcut"));
     assert_eq!(
         foreground_window(),
         other_handle,
@@ -1226,6 +1222,9 @@ fn desktop_no_focus_input_reaches_the_window_and_keeps_the_other_foreground() {
     log.wait_for("the click", |log| {
         !log.payloads("mouse down left ").is_empty()
     });
+    // The later posted click has drained any earlier posted keys or text.
+    assert!(log.payloads("key ").is_empty());
+    assert_eq!(log.characters(), "hola");
     assert!(
         log.payloads("mouse down left ")
             .contains(&"x=120 y=90".to_string()),
@@ -1307,6 +1306,137 @@ fn launch_controls(title: &str, extra: &[&str]) -> (LaunchedApp, Value, String) 
         resized.stderr
     );
     (app, launched, id)
+}
+
+#[cfg(windows)]
+#[test]
+fn desktop_no_focus_select_all_in_an_explicit_edit_via_cli_and_mcp() {
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+    use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
+        VK_RSHIFT, VK_RWIN,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetCursorPos, GetDlgItem, GetGUIThreadInfo, SMTO_ABORTIFHUNG,
+        SendMessageTimeoutW, WM_GETTEXT, WM_SETTEXT,
+    };
+
+    let _desktop = desktop_guard();
+    let (_back, _, back) = launch_controls("gentle-view background Edit", &[]);
+    let (_front, _, front) = launch_controls("gentle-view foreground Edit", &[]);
+    let mut client = McpClient::start();
+    let clicked = run(&["click", &front, "50", "55"]);
+    assert!(clicked.status.success(), "{}", clicked.stderr);
+
+    // SAFETY: only address our two fixtures. Windows marshals the system
+    // messages across processes; buffers live through each synchronous call.
+    let edit = |id: &str| unsafe {
+        GetDlgItem(Some(HWND(id.parse::<isize>().unwrap() as *mut _)), 1003).unwrap()
+    };
+    let target = edit(&back);
+    let active = edit(&front);
+    let id = target.0 as i64;
+    let message = |hwnd, msg, w, l| {
+        let mut result = 0;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                msg,
+                WPARAM(w),
+                LPARAM(l),
+                SMTO_ABORTIFHUNG,
+                1000,
+                Some(&mut result),
+            )
+        };
+        assert_ne!(sent.0, 0);
+        result
+    };
+    let state = |hwnd| {
+        let mut text = [0u16; 64];
+        let n = message(hwnd, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize);
+        let selection = message(hwnd, EM_GETSEL, 0, 0);
+        (String::from_utf16(&text[..n]).unwrap(), selection)
+    };
+    let foreground = || {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let mut cursor = POINT::default();
+        let keys = [
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_LSHIFT,
+            VK_RSHIFT,
+            VK_LMENU,
+            VK_RMENU,
+            VK_LWIN,
+            VK_RWIN,
+        ];
+        // SAFETY: query only the foreground thread and desktop input state.
+        unsafe {
+            GetGUIThreadInfo(0, &mut info).unwrap();
+            GetCursorPos(&mut cursor).unwrap();
+            assert_eq!(foreground_window(), front.parse::<i64>().unwrap());
+            assert_eq!(info.hwndFocus, active);
+            let held = keys.map(|key| GetAsyncKeyState(key.0 as i32) < 0);
+            (state(active), cursor.x, cursor.y, held)
+        }
+    };
+    let empty = run(&["key", &id.to_string(), "ctrl+a", "--no-focus"]);
+    assert_eq!(empty.status.code(), Some(1));
+    assert!(empty.stderr.contains("cannot verify select-all"));
+    assert_eq!(state(target), (String::new(), 0));
+
+    for (hwnd, value) in [(active, "front"), (target, "behind")] {
+        let text: Vec<_> = value.encode_utf16().chain([0]).collect();
+        assert_ne!(message(hwnd, WM_SETTEXT, 0, text.as_ptr() as isize), 0);
+    }
+    message(active, EM_SETSEL, 1, 3);
+    let before = foreground();
+    assert_eq!(before.0, ("front".into(), 1 | (3 << 16)));
+
+    for mcp in [false, true] {
+        message(target, EM_SETSEL, 2, 2);
+        let initial = state(target);
+        assert_eq!(initial, ("behind".into(), 2 | (2 << 16)));
+        for (window, chords, success) in [
+            (back.parse::<i64>().unwrap(), "ctrl+a", false),
+            (id, "ctrl+a enter", false),
+            (id, "ctrl+shift+p", false),
+            (id, "ctrl+a", true),
+        ] {
+            let output = if mcp {
+                let result = client.call_tool(
+                    "press_keys",
+                    json!({"window_id": window, "chords": chords, "no_focus": true}),
+                );
+                assert_eq!(result["isError"], !success, "{result}");
+                tool_text(&result)
+            } else {
+                let result = run(&["key", &window.to_string(), chords, "--no-focus"]);
+                assert_eq!(result.status.success(), success, "{}", result.stderr);
+                if success {
+                    result.stdout
+                } else {
+                    result.stderr
+                }
+            };
+            if success {
+                assert!(output.contains("delivery: edit-select-all"), "{output}");
+                assert_eq!(state(target), ("behind".into(), 6 << 16));
+            } else {
+                assert!(
+                    output.contains("unsupported background shortcut"),
+                    "{output}"
+                );
+                assert_eq!(state(target), initial);
+            }
+            assert_eq!(foreground(), before);
+        }
+    }
 }
 
 #[test]

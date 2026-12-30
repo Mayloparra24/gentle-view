@@ -8,7 +8,7 @@
 //!
 //! Real input checks foreground and keyboard focus before each move or batch.
 //! Windows cannot make that check atomic with delivery. The experimental
-//! alternative posts messages without changing the foreground or cursor.
+//! alternative addresses the window directly without changing foreground or cursor.
 
 use std::mem::size_of;
 use std::thread;
@@ -155,24 +155,71 @@ pub(super) fn press_key(
             send(hwnd, &events)
         }
         InputDelivery::PostMessage => {
-            let (virtual_key, modifiers) = resolve_chord(hwnd, window.0, chord)?;
-            let held = modifier_keys(modifiers);
-            for key in &held {
-                post_key(hwnd, window.0, *key, false)?;
-            }
-            post_key(hwnd, window.0, VIRTUAL_KEY(virtual_key), false)?;
-            // A character key also hands the app its text, the way a posted key
-            // press carries a `WM_CHAR` after it.
-            if let Key::Character(character) = chord.key {
-                post(hwnd, window.0, WM_CHAR, character as usize, 1)?;
-            }
-            post_key(hwnd, window.0, VIRTUAL_KEY(virtual_key), true)?;
-            for key in held.iter().rev() {
-                post_key(hwnd, window.0, *key, true)?;
-            }
-            Ok(())
+            crate::keys::validate_background_keys(&[chord])
+                .map_err(|message| Error::Failed(message.into()))?;
+            select_all(hwnd, window.0)
         }
     }
+}
+
+fn select_all(hwnd: HWND, handle: i64) -> Result<()> {
+    use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SendMessageTimeoutW,
+        WM_GETTEXTLENGTH,
+    };
+
+    let mut class = [0; 256];
+    // SAFETY: GetClassNameW writes within the supplied slice.
+    let count = unsafe { GetClassNameW(hwnd, &mut class) };
+    if hwnd == HWND_BROADCAST
+        || count <= 0
+        || !String::from_utf16_lossy(&class[..count as usize]).eq_ignore_ascii_case("Edit")
+    {
+        return Err(Error::Failed(format!(
+            "unsupported background shortcut target {handle}: pass the native Windows Edit HWND itself"
+        )));
+    }
+
+    let send = |message, param| {
+        let mut result = 0;
+        // SAFETY: only scalar parameters, including null output pointers for
+        // EM_GETSEL. No pointer into this process survives a timeout.
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                message,
+                WPARAM(0),
+                LPARAM(param),
+                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                500,
+                Some(&mut result),
+            )
+        };
+        if sent.0 == 0 {
+            return Err(Error::Failed(format!(
+                "Edit {handle}: message {message:#x} failed or timed out; selection unverified"
+            )));
+        }
+        Ok(result)
+    };
+
+    // EM_GETSEL packs two 16-bit offsets. Reject an empty field (zero
+    // could also mean an unanswered query) or an unrepresentable end.
+    let length = send(WM_GETTEXTLENGTH, 0)?;
+    if !(1..=u16::MAX as usize).contains(&length) {
+        return Err(Error::Failed(format!(
+            "Edit {handle}: cannot verify select-all for this text length (expected 1..=65535)"
+        )));
+    }
+    send(EM_SETSEL, -1)?;
+    let selection = send(EM_GETSEL, 0)? as u32;
+    if selection != (length as u32) << 16 || send(WM_GETTEXTLENGTH, 0)? != length {
+        return Err(Error::Failed(format!(
+            "Edit {handle}: could not verify full selection"
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn click(backend: &WindowsBackend, request: &ClickRequest) -> Result<()> {
