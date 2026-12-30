@@ -674,21 +674,22 @@ impl GentleViewServer {
         Parameters(args): Parameters<InvokeElementArgs>,
     ) -> Result<String, String> {
         let window = handle(args.window_id)?;
-        let resolution = select::resolve(
-            self.backend.as_ref(),
-            window,
-            &args.selector,
-            args.nth,
-            args.limits.depth(),
-            args.limits.max_nodes(),
-        )?;
-        report_warnings(&resolution.warnings);
-        self.backend
-            .invoke_element(window, &resolution.element.path)
+        let element = self
+            .backend
+            .invoke_selected(
+                &TreeRequest {
+                    window,
+                    depth: args.limits.depth(),
+                    max_nodes: args.limits.max_nodes(),
+                },
+                &args.selector,
+                args.nth,
+                report_warnings,
+            )
             .map_err(|error| error.to_string())?;
         Ok(format!(
             "invoked {} \"{}\" of window {}\n",
-            resolution.element.node.role, resolution.element.node.name, window.0
+            element.role, element.name, window.0
         ))
     }
 }

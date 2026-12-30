@@ -121,9 +121,8 @@ pub struct KeyChord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputDelivery {
-    /// Bring the window to the foreground, check that it really is, then send
-    /// real input. The backend fails instead of sending when another window
-    /// holds the foreground, so input never lands in the app the user is using.
+    /// Bring the window to the foreground and recheck focus before real input.
+    /// Windows can still change focus between a check and event delivery.
     #[default]
     Focus,
     /// Post the input messages straight to the window, without moving the
@@ -498,6 +497,16 @@ pub trait Backend {
         delivery: InputDelivery,
     ) -> Result<()>;
 
+    /// Continue a sequence without taking back focus from a different window.
+    fn press_next_key(
+        &self,
+        window: WindowHandle,
+        chord: KeyChord,
+        delivery: InputDelivery,
+    ) -> Result<()> {
+        self.press_key(window, chord, delivery)
+    }
+
     /// Click a point inside a window's client area, in physical pixels.
     fn click(&self, request: &ClickRequest) -> Result<()>;
 
@@ -515,9 +524,23 @@ pub trait Backend {
     /// and at most `request.max_nodes` elements.
     fn accessibility_tree(&self, request: &TreeRequest) -> Result<AccessibilityTree>;
 
-    /// Press the element at `path` — its index path in the tree the last read
-    /// returned — through the element's Invoke pattern, without the mouse.
+    /// Press the control currently at this index path. A path is not a stable
+    /// identity across tree changes; use `invoke_selected` for selectors.
     fn invoke_element(&self, window: WindowHandle, path: &[usize]) -> Result<()>;
+
+    /// Resolve and press the same element without replaying a live index path.
+    /// Report search warnings before attempting the Invoke pattern.
+    fn invoke_selected(
+        &self,
+        _request: &TreeRequest,
+        _selector: &str,
+        _nth: Option<usize>,
+        _warn: fn(&[String]),
+    ) -> Result<AccessibilityNode> {
+        Err(Error::Failed(
+            "this backend cannot invoke a selector safely".into(),
+        ))
+    }
 }
 
 /// The backend for the OS this binary runs on.

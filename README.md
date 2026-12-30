@@ -619,14 +619,24 @@ client area when `--at` is missing and prints the point it scrolled at. The
 target app must be DPI aware for its own messages to carry those same numbers;
 GPUI apps are, and so is `examples/test_window.rs`.
 
-### Input never lands in another app
+Each scroll axis accepts **−273 to 273 notches** with or without `--no-focus`.
+Windows delivers the wheel distance as a signed 16-bit value in both modes.
+If either axis exceeds its limit, neither is sent and the command does not
+take focus or move the cursor.
 
-By default every input command brings the window to the foreground with the same
-logic as `focus`, **checks that it really is the foreground window**, and only
-then sends the input. When another window keeps the foreground the command exits
-non-zero without sending anything: typing into whatever app you are working in
-would be worse than an error. A mouse command also refuses a client point that
-another window covers, for the same reason.
+### How input checks focus
+
+By default, input brings the window to the foreground and waits for keyboard
+focus in that window or a child. Before each cursor move and each batch of
+events, it checks both again. Only the first chord of a key sequence takes
+focus; later chords stop rather than take it back. Mouse commands also reject
+covered points.
+If a check fails, the command stops with an error. Earlier events may already
+have arrived; a drag still attempts to release the button it pressed.
+
+**The check and delivery are not atomic.** Focus or the pointer can still
+change between them, and Windows may deliver input to another app. Leave the
+desktop alone while commands run.
 
 `--no-focus` (experimental) is the alternative: it posts the input messages
 (`WM_KEYDOWN`, `WM_KEYUP`, `WM_CHAR`, `WM_MOUSE*`, `WM_MOUSEWHEEL`) straight to
@@ -761,6 +771,12 @@ CI (`.github/workflows/ci.yml`) runs on every pull request and on `main`, on a
 Windows runner: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
 and `cargo test --lib --test cli --test mcp`. The desktop tests are not part of
 CI; run them locally before a change that touches windows, capture or input.
+
+Before release, also repeat the [Windows GPUI spike](docs/spikes/windows.md)
+on an interactive desktop with [the GPUI fixture](fixtures/gpui-fixture).
+Launch the fixture, verify typing, a shortcut and a click in the app, then
+compare client screenshots before and after covering the window. Record the
+build, observed input and capture results, and any failures or skipped checks.
 
 ## Roadmap
 

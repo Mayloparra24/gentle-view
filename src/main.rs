@@ -567,24 +567,26 @@ fn run(cli: Cli) -> Result<(), String> {
             limits,
         } => {
             let handle = parse_window_id(&id)?;
-            let resolution = select::resolve(
-                backend.as_ref(),
-                handle,
-                &selector,
-                nth,
-                limits.depth,
-                limits.max_nodes,
-            )?;
-            for warning in &resolution.warnings {
-                eprintln!("gentle-view: warning: {warning}");
-            }
-            backend
-                .invoke_element(handle, &resolution.element.path)
+            let element = backend
+                .invoke_selected(
+                    &TreeRequest {
+                        window: handle,
+                        depth: limits.depth,
+                        max_nodes: limits.max_nodes,
+                    },
+                    &selector,
+                    nth,
+                    |warnings| {
+                        for warning in warnings {
+                            eprintln!("gentle-view: warning: {warning}");
+                        }
+                    },
+                )
                 .map_err(|error| error.to_string())?;
             let output = InvokeOutput {
                 action: "invoke",
                 window_id: handle.0,
-                element: resolution.element.node,
+                element,
             };
             if cli.json {
                 print_json(&output)

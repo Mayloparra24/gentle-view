@@ -6,12 +6,9 @@
 //! exactly the pixel a default `capture` of the same window shows, so an agent
 //! can point at what it saw in a screenshot.
 //!
-//! The default delivery is real input. The window is brought to the foreground,
-//! proven to be there and proven to be under the point, and only then does
-//! anything reach `SendInput`; when any of that fails nothing is sent, so input
-//! never lands in the app the user is working in. The experimental alternative
-//! posts the input messages to the window and leaves the foreground, the cursor
-//! and the user's own input alone.
+//! Real input checks foreground and keyboard focus before each move or batch.
+//! Windows cannot make that check atomic with delivery. The experimental
+//! alternative posts messages without changing the foreground or cursor.
 
 use std::mem::size_of;
 use std::thread;
@@ -113,7 +110,7 @@ pub(super) fn type_text(
                     ],
                 })
                 .collect();
-            send(&events)
+            send(hwnd, &events)
         }
         InputDelivery::PostMessage => {
             for step in typing_steps(text) {
@@ -132,7 +129,7 @@ pub(super) fn type_text(
 }
 
 pub(super) fn press_key(
-    backend: &WindowsBackend,
+    focus_backend: Option<&WindowsBackend>,
     window: WindowHandle,
     chord: KeyChord,
     delivery: InputDelivery,
@@ -141,7 +138,9 @@ pub(super) fn press_key(
     existing(hwnd, window.0)?;
     match delivery {
         InputDelivery::Focus => {
-            let hwnd = ensure_foreground(backend, window)?;
+            if let Some(backend) = focus_backend {
+                ensure_foreground(backend, window)?;
+            }
             let (virtual_key, modifiers) = resolve_chord(hwnd, window.0, chord)?;
             let held = modifier_keys(modifiers);
             let mut events = Vec::new();
@@ -153,7 +152,7 @@ pub(super) fn press_key(
             for key in held.iter().rev() {
                 events.push(key_event(*key, KEYEVENTF_KEYUP));
             }
-            send(&events)
+            send(hwnd, &events)
         }
         InputDelivery::PostMessage => {
             let (virtual_key, modifiers) = resolve_chord(hwnd, window.0, chord)?;
@@ -185,13 +184,14 @@ pub(super) fn click(backend: &WindowsBackend, request: &ClickRequest) -> Result<
             let hwnd = ensure_foreground(backend, request.window)?;
             let screen = client_to_screen(hwnd, request.window.0, request.position)?;
             pointer_at(hwnd, request.window.0, request.position, screen)?;
-            move_cursor(screen)?;
+            move_cursor(hwnd, screen)?;
             let mut events = Vec::new();
             for _ in 0..request.count {
                 events.push(mouse_event(button.down));
                 events.push(mouse_event(button.up));
             }
-            send(&events)
+            pointer_at(hwnd, request.window.0, request.position, screen)?;
+            send(hwnd, &events)
         }
         InputDelivery::PostMessage => {
             check_inside(hwnd, request.window.0, request.position)?;
@@ -230,7 +230,7 @@ pub(super) fn hover(
             let hwnd = ensure_foreground(backend, window)?;
             let screen = client_to_screen(hwnd, window.0, position)?;
             pointer_at(hwnd, window.0, position, screen)?;
-            move_cursor(screen)
+            move_cursor(hwnd, screen)
         }
         InputDelivery::PostMessage => {
             check_inside(hwnd, window.0, position)?;
@@ -247,17 +247,30 @@ pub(super) fn drag(backend: &WindowsBackend, request: &DragRequest) -> Result<()
             let hwnd = ensure_foreground(backend, request.window)?;
             let from = client_to_screen(hwnd, request.window.0, request.from)?;
             let to = client_to_screen(hwnd, request.window.0, request.to)?;
-            pointer_at(hwnd, request.window.0, request.from, from)?;
-            pointer_at(hwnd, request.window.0, request.to, to)?;
-            move_cursor(from)?;
-            send(&[mouse_event(MOUSEEVENTF_LEFTDOWN)])?;
-            for step in 1..=DRAG_STEPS {
-                move_cursor(POINT {
+            let checked_step = |step| {
+                let screen = POINT {
                     x: between(from.x, to.x, step),
                     y: between(from.y, to.y, step),
-                })?;
-            }
-            send(&[mouse_event(MOUSEEVENTF_LEFTUP)])
+                };
+                let point = Point {
+                    x: between(request.from.x, request.to.x, step),
+                    y: between(request.from.y, request.to.y, step),
+                };
+                pointer_at(hwnd, request.window.0, point, screen)?;
+                Ok(screen)
+            };
+            start_drag(checked_step, || {
+                move_cursor(hwnd, from)?;
+                checked_step(0)?;
+                send(hwnd, &[mouse_event(MOUSEEVENTF_LEFTDOWN)])
+            })?;
+            finish_drag(
+                |step| {
+                    move_cursor(hwnd, checked_step(step)?)?;
+                    recheck_focus(hwnd)
+                },
+                || send_chunk(&[mouse_event(MOUSEEVENTF_LEFTUP)]),
+            )
         }
         InputDelivery::PostMessage => {
             check_inside(hwnd, request.window.0, request.from)?;
@@ -288,21 +301,52 @@ pub(super) fn drag(backend: &WindowsBackend, request: &DragRequest) -> Result<()
     }
 }
 
+fn start_drag(
+    check: impl Fn(i32) -> Result<POINT>,
+    press: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    for step in 0..=DRAG_STEPS {
+        check(step)?;
+    }
+    press()
+}
+
+fn finish_drag(
+    move_step: impl FnMut(i32) -> Result<()>,
+    release: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    // Once down, always attempt just the matching up, even after losing focus.
+    let movement = (1..=DRAG_STEPS).try_for_each(move_step);
+    movement.and(release())
+}
+
+fn wheel_delta(notches: i32) -> Result<i32> {
+    // Even SendInput reaches the app as a signed 16-bit wheel distance.
+    let unit = WHEEL_DELTA as i32;
+    let limit = i32::from(i16::MAX) / unit;
+    if !(-limit..=limit).contains(&notches) {
+        return Err(Error::Failed(format!(
+            "cannot scroll {notches} notches: each axis must be between -{limit} and {limit}"
+        )));
+    }
+    Ok(notches * unit)
+}
+
 pub(super) fn scroll(backend: &WindowsBackend, request: &ScrollRequest) -> Result<Point> {
+    let vertical = wheel_delta(request.delta_y)?;
+    let horizontal = wheel_delta(request.delta_x)?;
     let hwnd = to_hwnd(request.window);
     existing(hwnd, request.window.0)?;
     let point = match request.at {
         Some(point) => point,
         None => client_center(hwnd, request.window.0)?,
     };
-    let vertical = request.delta_y * WHEEL_DELTA as i32;
-    let horizontal = request.delta_x * WHEEL_DELTA as i32;
     match request.delivery {
         InputDelivery::Focus => {
             let hwnd = ensure_foreground(backend, request.window)?;
             let screen = client_to_screen(hwnd, request.window.0, point)?;
             pointer_at(hwnd, request.window.0, point, screen)?;
-            move_cursor(screen)?;
+            move_cursor(hwnd, screen)?;
             // The wheel goes to the window under the cursor, so the cursor is
             // already there.
             let mut events = Vec::new();
@@ -312,7 +356,8 @@ pub(super) fn scroll(backend: &WindowsBackend, request: &ScrollRequest) -> Resul
             if horizontal != 0 {
                 events.push(wheel_event(horizontal, MOUSEEVENTF_HWHEEL));
             }
-            send(&events)?;
+            pointer_at(hwnd, request.window.0, point, screen)?;
+            send(hwnd, &events)?;
         }
         InputDelivery::PostMessage => {
             let screen = client_to_screen(hwnd, request.window.0, point)?;
@@ -340,29 +385,12 @@ pub(super) fn scroll(backend: &WindowsBackend, request: &ScrollRequest) -> Resul
 fn ensure_foreground(backend: &WindowsBackend, window: WindowHandle) -> Result<HWND> {
     backend.focus(window)?;
     let hwnd = to_hwnd(window);
-    // SAFETY: `GetForegroundWindow` only queries the window manager.
-    if unsafe { GetForegroundWindow() } != hwnd {
-        return Err(Error::Failed(format!(
-            "window {} stopped being the foreground window, so no input was sent: input must never \
-             land in another app (bring the window up with `gentle-view focus {}` and retry, or \
-             use --no-focus)",
-            window.0, window.0
-        )));
-    }
-    // SAFETY: `GetWindowThreadProcessId` only reads the thread of a window.
-    let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
     let deadline = Instant::now() + FOCUS_DEADLINE;
     loop {
-        let mut info = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `cbSize` is set and `info` outlives the call.
-        let known = unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok();
-        // SAFETY: `IsChild` only compares handles, so a window the app focused
-        // inside the one this command was given counts too.
-        let focused = info.hwndFocus == hwnd || unsafe { IsChild(hwnd, info.hwndFocus) }.as_bool();
-        if known && focused {
+        let focused = has_keyboard_focus(hwnd);
+        // SAFETY: only queries the window manager.
+        check_foreground(hwnd, unsafe { GetForegroundWindow() })?;
+        if focused {
             return Ok(hwnd);
         }
         if Instant::now() >= deadline {
@@ -375,6 +403,54 @@ fn ensure_foreground(backend: &WindowsBackend, window: WindowHandle) -> Result<H
         }
         thread::sleep(FOCUS_POLL_INTERVAL);
     }
+}
+
+fn has_keyboard_focus(hwnd: HWND) -> bool {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: these queries only read window state; info has the required size.
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        thread != 0
+            && GetGUIThreadInfo(thread, &mut info).is_ok()
+            && (info.hwndFocus == hwnd || IsChild(hwnd, info.hwndFocus).as_bool())
+    }
+}
+
+fn check_foreground(hwnd: HWND, foreground: HWND) -> Result<()> {
+    if foreground != hwnd {
+        let handle = from_hwnd(hwnd).0;
+        return Err(Error::Failed(format!(
+            "window {handle} stopped being the foreground window, so no input was sent: input must never \
+             land in another app (bring the window up with `gentle-view focus {handle}` and retry, or \
+             use --no-focus)"
+        )));
+    }
+    Ok(())
+}
+
+// Never reacquire or wait for focus in the middle of an operation.
+fn recheck_focus(hwnd: HWND) -> Result<()> {
+    let focused = has_keyboard_focus(hwnd);
+    // SAFETY: only queries the window manager.
+    require_focus(hwnd, unsafe { GetForegroundWindow() }, focused)
+}
+
+fn require_focus(hwnd: HWND, foreground: HWND, focused: bool) -> Result<()> {
+    let reason = if foreground != hwnd {
+        "stopped being the foreground window"
+    } else if !focused {
+        "lost keyboard focus"
+    } else {
+        return Ok(());
+    };
+    Err(Error::Failed(format!(
+        "window {} {reason}, so input stopped. Earlier input may have arrived. \
+         Inspect the target before replaying input.",
+        from_hwnd(hwnd).0
+    )))
 }
 
 /// One step of typing: a Unicode code unit, or the Enter key.
@@ -527,18 +603,24 @@ fn mouse_input(mouse_data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
 }
 
 /// Hand the events to Windows, in order.
-fn send(events: &[INPUT]) -> Result<()> {
+fn send(hwnd: HWND, events: &[INPUT]) -> Result<()> {
     for chunk in events.chunks(SEND_CHUNK) {
-        // SAFETY: the array is valid for the call and nothing outlives it.
-        let sent = unsafe { SendInput(chunk, size_of::<INPUT>() as i32) };
-        if sent as usize != chunk.len() {
-            return Err(Error::Failed(format!(
-                "Windows accepted {sent} of {} input events: another process may have blocked the \
-                 input stream (Windows only lets a process send input to windows of the same or a \
-                 lower integrity level)",
-                chunk.len()
-            )));
-        }
+        recheck_focus(hwnd)?;
+        send_chunk(chunk)?;
+    }
+    Ok(())
+}
+
+fn send_chunk(chunk: &[INPUT]) -> Result<()> {
+    // SAFETY: the array is valid for the call and nothing outlives it.
+    let sent = unsafe { SendInput(chunk, size_of::<INPUT>() as i32) };
+    if sent as usize != chunk.len() {
+        return Err(Error::Failed(format!(
+            "Windows accepted {sent} of {} input events: another process may have blocked the \
+             input stream (Windows only lets a process send input to windows of the same or a \
+             lower integrity level)",
+            chunk.len()
+        )));
     }
     Ok(())
 }
@@ -550,7 +632,8 @@ fn send(events: &[INPUT]) -> Result<()> {
 /// point the caller asked for. The move itself is still a real one: the window
 /// under it receives `WM_MOUSEMOVE`, and the button and wheel events that follow
 /// through `SendInput` act on the cursor.
-fn move_cursor(screen: POINT) -> Result<()> {
+fn move_cursor(hwnd: HWND, screen: POINT) -> Result<()> {
+    recheck_focus(hwnd)?;
     // SAFETY: only moves the cursor.
     unsafe { SetCursorPos(screen.x, screen.y) }.map_err(|error| {
         Error::Failed(format!(
@@ -737,5 +820,115 @@ impl ButtonEvents {
                 state: MK_MBUTTON,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_scroll_is_rejected_before_even_looking_up_the_window() {
+        let limit = 273;
+        for delivery in [InputDelivery::Focus, InputDelivery::PostMessage] {
+            for delta in [i32::MIN, -limit - 1, limit + 1, i32::MAX] {
+                for (delta_x, delta_y) in [(delta, 1), (1, delta)] {
+                    let result = WindowsBackend.scroll(&ScrollRequest {
+                        window: WindowHandle(0),
+                        delta_x,
+                        delta_y,
+                        at: None,
+                        delivery,
+                    });
+                    assert_eq!(
+                        result,
+                        Err(Error::Failed(format!(
+                            "cannot scroll {delta} notches: each axis must be between -{limit} and {limit}"
+                        )))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_limits_preserve_direction() {
+        for sign in [-1, 1] {
+            assert_eq!(wheel_delta(sign * 273), Ok(sign * 32_760));
+        }
+    }
+
+    #[test]
+    fn input_requires_both_foreground_and_keyboard_focus() {
+        let target = to_hwnd(WindowHandle(1));
+        assert_eq!(require_focus(target, target, true), Ok(()));
+        assert_eq!(
+            check_foreground(target, HWND::default()),
+            Err(Error::Failed(
+                "window 1 stopped being the foreground window, so no input was sent: input must never \
+                 land in another app (bring the window up with `gentle-view focus 1` and retry, or \
+                 use --no-focus)"
+                    .into()
+            ))
+        );
+    }
+
+    #[test]
+    fn focus_loss_during_delivery_warns_against_blind_replay() {
+        let target = to_hwnd(WindowHandle(1));
+        for (foreground, focused, reason) in [
+            (HWND::default(), true, "stopped being the foreground window"),
+            (target, false, "lost keyboard focus"),
+        ] {
+            assert_eq!(
+                require_focus(target, foreground, focused),
+                Err(Error::Failed(format!(
+                    "window 1 {reason}, so input stopped. Earlier input may have arrived. \
+                     Inspect the target before replaying input."
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn covered_drag_step_prevents_mouse_down() {
+        for blocked in 0..=DRAG_STEPS {
+            let mut pressed = false;
+            let result = start_drag(
+                |step| {
+                    if step == blocked {
+                        return Err(Error::Failed("covered".into()));
+                    }
+                    Ok(POINT::default())
+                },
+                || {
+                    pressed = true;
+                    Ok(())
+                },
+            );
+            assert!(!pressed, "pressed despite covered step {blocked}");
+            assert_eq!(result, Err(Error::Failed("covered".into())));
+        }
+    }
+
+    #[test]
+    fn losing_focus_stops_drag_steps_but_releases_the_button() {
+        let mut steps = Vec::new();
+        let mut released = false;
+        let target = to_hwnd(WindowHandle(1));
+        let result = finish_drag(
+            |step| {
+                require_focus(target, target, step != 2)?;
+                steps.push(step);
+                Ok(())
+            },
+            || {
+                released = true;
+                Ok(())
+            },
+        );
+        assert_eq!(result, require_focus(target, target, false));
+        assert_eq!(steps, [1]);
+        assert!(released);
     }
 }

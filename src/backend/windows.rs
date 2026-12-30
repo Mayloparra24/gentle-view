@@ -305,7 +305,16 @@ impl Backend for WindowsBackend {
         chord: KeyChord,
         delivery: InputDelivery,
     ) -> Result<()> {
-        windows_input::press_key(self, window, chord, delivery)
+        windows_input::press_key(Some(self), window, chord, delivery)
+    }
+
+    fn press_next_key(
+        &self,
+        window: WindowHandle,
+        chord: KeyChord,
+        delivery: InputDelivery,
+    ) -> Result<()> {
+        windows_input::press_key(None, window, chord, delivery)
     }
 
     fn click(&self, request: &ClickRequest) -> Result<()> {
@@ -330,6 +339,16 @@ impl Backend for WindowsBackend {
 
     fn invoke_element(&self, window: WindowHandle, path: &[usize]) -> Result<()> {
         windows_accessibility::invoke(window, path)
+    }
+
+    fn invoke_selected(
+        &self,
+        request: &TreeRequest,
+        selector: &str,
+        nth: Option<usize>,
+        warn: fn(&[String]),
+    ) -> Result<super::AccessibilityNode> {
+        windows_accessibility::invoke_selected(request, selector, nth, warn)
     }
 }
 
@@ -864,17 +883,22 @@ mod tests {
             "window 1 does not exist (find the ids with `gentle-view windows`)".to_string(),
         );
 
+        let request = TreeRequest {
+            window: WindowHandle(1),
+            depth: 8,
+            max_nodes: 2000,
+        };
         let tree = backend
-            .accessibility_tree(&TreeRequest {
-                window: WindowHandle(1),
-                depth: 8,
-                max_nodes: 2000,
-            })
+            .accessibility_tree(&request)
             .expect_err("window 1 does not exist on a test desktop");
         assert_eq!(tree, missing);
 
+        assert_eq!(
+            backend.invoke_element(request.window, &[0]),
+            Err(missing.clone())
+        );
         let invoked = backend
-            .invoke_element(WindowHandle(1), &[0])
+            .invoke_selected(&request, "button", None, |_| {})
             .expect_err("window 1 does not exist on a test desktop");
         assert_eq!(invoked, missing);
     }

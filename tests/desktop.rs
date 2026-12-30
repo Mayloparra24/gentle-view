@@ -124,10 +124,11 @@ fn example_name() -> &'static str {
 
 /// Path of the compiled `examples/test_window` binary.
 fn example_exe() -> PathBuf {
-    let mut directory = std::env::current_exe().expect("the test binary has a path");
-    directory.pop(); // the test binary file name
-    directory.pop(); // the `deps` directory
-    let path = directory.join("examples").join(example_name());
+    // Cargo may place the test runner outside `deps`. The CLI and examples
+    // still share the same profile directory.
+    let path = PathBuf::from(env!("CARGO_BIN_EXE_gentle-view"))
+        .with_file_name("examples")
+        .join(example_name());
     assert!(
         path.is_file(),
         "the test window example is missing at {}. `cargo test` builds every example; \
@@ -1132,6 +1133,30 @@ fn desktop_click_outside_the_client_area_is_rejected_and_sends_nothing() {
         "a rejected point must send nothing, but the window received:\n{}",
         input.join("\n")
     );
+}
+
+#[test]
+fn desktop_next_chord_does_not_reclaim_focus() {
+    use gentle_view::backend::{InputDelivery, WindowHandle, active};
+    let _desktop = desktop_guard();
+    let (_app, target) = launch_example("gentle-view chord target");
+    let (_other, other) = launch_example("gentle-view chord other");
+    let other_id = window_id(&other);
+    assert!(run(&["focus", &other_id]).status.success());
+    let foreground = other_id.parse::<i64>().unwrap();
+    assert_eq!(foreground_window(), foreground);
+    let result = active().press_next_key(
+        WindowHandle(window_id(&target).parse().unwrap()),
+        gentle_view::keys::parse_chords("f8").unwrap()[0],
+        InputDelivery::Focus,
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("stopped being the foreground window")
+    );
+    assert_eq!(foreground_window(), foreground);
 }
 
 #[test]
