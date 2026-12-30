@@ -67,6 +67,23 @@ pub fn parse_chords(input: &str) -> Result<Vec<KeyChord>, String> {
 /// one before the next arrives.
 const CHORD_GAP: Duration = Duration::from_millis(30);
 
+pub(crate) fn validate_background_keys(chords: &[KeyChord]) -> Result<(), &'static str> {
+    let select_all = KeyChord {
+        key: Key::Virtual(b'A' as u16),
+        modifiers: Modifiers {
+            control: true,
+            ..Default::default()
+        },
+    };
+    if chords == [select_all] {
+        Ok(())
+    } else {
+        Err(
+            "unsupported background shortcut: only a single Ctrl+A on a native Windows Edit HWND is supported",
+        )
+    }
+}
+
 /// Press every chord of a parsed sequence, in order.
 ///
 /// A chord can open a palette or a menu whose own widget takes the following
@@ -78,6 +95,9 @@ pub fn press_chords<B: Backend + ?Sized>(
     chords: &[KeyChord],
     delivery: InputDelivery,
 ) -> Result<(), String> {
+    if delivery == InputDelivery::PostMessage {
+        validate_background_keys(chords)?;
+    }
     for (index, chord) in chords.iter().enumerate() {
         if index == 0 {
             backend.press_key(window, *chord, delivery)

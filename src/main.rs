@@ -98,7 +98,7 @@ enum Command {
     },
     /// Press a key, a shortcut or a sequence of shortcuts.
     Key {
-        /// Window id, from `gentle-view windows`.
+        /// Window id. With --no-focus, use the native Windows Edit HWND itself (Ctrl+A only).
         id: String,
         /// One chord (`ctrl+shift+p`) or a space-separated sequence
         /// (`"ctrl+k ctrl+s"`), pressed in that order.
@@ -235,7 +235,7 @@ struct TreeArgs {
 /// How every input command delivers its input.
 #[derive(Debug, clap::Args)]
 struct DeliveryArgs {
-    /// Post the input to the window without taking the focus (experimental).
+    /// Target the window without taking focus (experimental).
     #[arg(long)]
     no_focus: bool,
 }
@@ -431,7 +431,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 &InputOutput::Key {
                     window_id: handle.0,
                     chords: spoken,
-                    delivery,
+                    delivery: match delivery {
+                        InputDelivery::Focus => "focus",
+                        InputDelivery::PostMessage => "edit-select-all",
+                    },
                 },
                 cli.json,
             )
@@ -704,11 +707,11 @@ enum InputOutput {
         text: String,
         delivery: InputDelivery,
     },
-    /// Chords pressed, in the order they were pressed.
+    /// Requested chords and how they were delivered.
     Key {
         window_id: i64,
         chords: Vec<String>,
-        delivery: InputDelivery,
+        delivery: &'static str,
     },
     /// One click, or several press/release pairs of the same button.
     Click {

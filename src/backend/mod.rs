@@ -125,9 +125,8 @@ pub enum InputDelivery {
     /// Windows can still change focus between a check and event delivery.
     #[default]
     Focus,
-    /// Post the input messages straight to the window, without moving the
-    /// foreground window or the mouse cursor. Experimental: whether the target
-    /// app reacts depends on how it reads its input.
+    /// Target the window directly without moving focus or the mouse.
+    /// Keys use verified Edit selection; other input posts messages.
     PostMessage,
 }
 
