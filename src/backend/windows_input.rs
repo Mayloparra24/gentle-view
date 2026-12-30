@@ -247,23 +247,26 @@ pub(super) fn drag(backend: &WindowsBackend, request: &DragRequest) -> Result<()
             let hwnd = ensure_foreground(backend, request.window)?;
             let from = client_to_screen(hwnd, request.window.0, request.from)?;
             let to = client_to_screen(hwnd, request.window.0, request.to)?;
-            pointer_at(hwnd, request.window.0, request.from, from)?;
-            pointer_at(hwnd, request.window.0, request.to, to)?;
-            move_cursor(hwnd, from)?;
-            pointer_at(hwnd, request.window.0, request.from, from)?;
-            send(hwnd, &[mouse_event(MOUSEEVENTF_LEFTDOWN)])?;
+            let checked_step = |step| {
+                let screen = POINT {
+                    x: between(from.x, to.x, step),
+                    y: between(from.y, to.y, step),
+                };
+                let point = Point {
+                    x: between(request.from.x, request.to.x, step),
+                    y: between(request.from.y, request.to.y, step),
+                };
+                pointer_at(hwnd, request.window.0, point, screen)?;
+                Ok(screen)
+            };
+            start_drag(checked_step, || {
+                move_cursor(hwnd, from)?;
+                checked_step(0)?;
+                send(hwnd, &[mouse_event(MOUSEEVENTF_LEFTDOWN)])
+            })?;
             finish_drag(
                 |step| {
-                    let screen = POINT {
-                        x: between(from.x, to.x, step),
-                        y: between(from.y, to.y, step),
-                    };
-                    let point = Point {
-                        x: between(request.from.x, request.to.x, step),
-                        y: between(request.from.y, request.to.y, step),
-                    };
-                    pointer_at(hwnd, request.window.0, point, screen)?;
-                    move_cursor(hwnd, screen)?;
+                    move_cursor(hwnd, checked_step(step)?)?;
                     recheck_focus(hwnd)
                 },
                 || send_chunk(&[mouse_event(MOUSEEVENTF_LEFTUP)]),
@@ -296,6 +299,16 @@ pub(super) fn drag(backend: &WindowsBackend, request: &DragRequest) -> Result<()
             post_mouse(hwnd, request.window.0, WM_LBUTTONUP, 0, request.to)
         }
     }
+}
+
+fn start_drag(
+    check: impl Fn(i32) -> Result<POINT>,
+    press: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    for step in 0..=DRAG_STEPS {
+        check(step)?;
+    }
+    press()
 }
 
 fn finish_drag(
@@ -410,8 +423,9 @@ fn check_foreground(hwnd: HWND, foreground: HWND) -> Result<()> {
     if foreground != hwnd {
         let handle = from_hwnd(hwnd).0;
         return Err(Error::Failed(format!(
-            "window {handle} stopped being the foreground window, so input stopped \
-             (bring the window up with `gentle-view focus {handle}` and retry, or use --no-focus)"
+            "window {handle} stopped being the foreground window, so no input was sent: input must never \
+             land in another app (bring the window up with `gentle-view focus {handle}` and retry, or \
+             use --no-focus)"
         )));
     }
     Ok(())
@@ -425,14 +439,18 @@ fn recheck_focus(hwnd: HWND) -> Result<()> {
 }
 
 fn require_focus(hwnd: HWND, foreground: HWND, focused: bool) -> Result<()> {
-    check_foreground(hwnd, foreground)?;
-    if !focused {
-        return Err(Error::Failed(format!(
-            "window {} lost keyboard focus, so input stopped",
-            from_hwnd(hwnd).0
-        )));
-    }
-    Ok(())
+    let reason = if foreground != hwnd {
+        "stopped being the foreground window"
+    } else if !focused {
+        "lost keyboard focus"
+    } else {
+        return Ok(());
+    };
+    Err(Error::Failed(format!(
+        "window {} {reason}, so input stopped. Earlier input may have arrived. \
+         Inspect the target before replaying input.",
+        from_hwnd(hwnd).0
+    )))
 }
 
 /// One step of typing: a Unicode code unit, or the Enter key.
@@ -844,8 +862,53 @@ mod tests {
     fn input_requires_both_foreground_and_keyboard_focus() {
         let target = to_hwnd(WindowHandle(1));
         assert_eq!(require_focus(target, target, true), Ok(()));
-        assert!(require_focus(target, HWND::default(), true).is_err());
-        assert!(require_focus(target, target, false).is_err());
+        assert_eq!(
+            check_foreground(target, HWND::default()),
+            Err(Error::Failed(
+                "window 1 stopped being the foreground window, so no input was sent: input must never \
+                 land in another app (bring the window up with `gentle-view focus 1` and retry, or \
+                 use --no-focus)"
+                    .into()
+            ))
+        );
+    }
+
+    #[test]
+    fn focus_loss_during_delivery_warns_against_blind_replay() {
+        let target = to_hwnd(WindowHandle(1));
+        for (foreground, focused, reason) in [
+            (HWND::default(), true, "stopped being the foreground window"),
+            (target, false, "lost keyboard focus"),
+        ] {
+            assert_eq!(
+                require_focus(target, foreground, focused),
+                Err(Error::Failed(format!(
+                    "window 1 {reason}, so input stopped. Earlier input may have arrived. \
+                     Inspect the target before replaying input."
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn covered_drag_step_prevents_mouse_down() {
+        for blocked in 0..=DRAG_STEPS {
+            let mut pressed = false;
+            let result = start_drag(
+                |step| {
+                    if step == blocked {
+                        return Err(Error::Failed("covered".into()));
+                    }
+                    Ok(POINT::default())
+                },
+                || {
+                    pressed = true;
+                    Ok(())
+                },
+            );
+            assert!(!pressed, "pressed despite covered step {blocked}");
+            assert_eq!(result, Err(Error::Failed("covered".into())));
+        }
     }
 
     #[test]
