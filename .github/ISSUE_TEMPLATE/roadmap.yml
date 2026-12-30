@@ -1,0 +1,24 @@
+name: Roadmap phase
+description: Plan a roadmap phase that will ship in one pull request.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What should users be able to do after this phase?
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: Describe the work for this pull request and any prerequisites.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: List observable outcomes and how to verify them.
+    validations:
+      required: true
