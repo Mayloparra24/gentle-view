@@ -124,10 +124,11 @@ fn example_name() -> &'static str {
 
 /// Path of the compiled `examples/test_window` binary.
 fn example_exe() -> PathBuf {
-    let mut directory = std::env::current_exe().expect("the test binary has a path");
-    directory.pop(); // the test binary file name
-    directory.pop(); // the `deps` directory
-    let path = directory.join("examples").join(example_name());
+    // Cargo may place the test runner outside `deps`. The CLI and examples
+    // still share the same profile directory.
+    let path = PathBuf::from(env!("CARGO_BIN_EXE_gentle-view"))
+        .with_file_name("examples")
+        .join(example_name());
     assert!(
         path.is_file(),
         "the test window example is missing at {}. `cargo test` builds every example; \
