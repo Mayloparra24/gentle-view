@@ -18,7 +18,9 @@
 //! matched exactly. The steps of a chain are descendants of each other, so
 //! `window >> button` never matches the window itself.
 
-use crate::backend::{AccessibilityNode, Backend, Point, TreeRequest, WindowHandle};
+use crate::backend::{
+    AccessibilityNode, AccessibilityTree, Backend, Point, TreeRequest, WindowHandle,
+};
 
 /// How many levels below the window element `find`, `click --selector` and
 /// `invoke` read by default, the same depth `tree` has.
@@ -55,8 +57,7 @@ impl Selector {
 /// One element a selector matched, with its index path in the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match<'a> {
-    /// Index path from the window element down to this one, which is what the
-    /// backend needs to act on the live element the tree described.
+    /// Index path from the window element within this snapshot only.
     pub path: Vec<usize>,
     /// The element itself.
     pub node: &'a AccessibilityNode,
@@ -418,6 +419,15 @@ pub fn search<B: Backend + ?Sized>(
             max_nodes,
         })
         .map_err(|error| error.to_string())?;
+    search_tree(window, selector, &parsed, &tree)
+}
+
+pub(crate) fn search_tree(
+    window: WindowHandle,
+    selector: &str,
+    parsed: &Selector,
+    tree: &AccessibilityTree,
+) -> Result<Search, String> {
     let selector = selector.trim();
 
     let mut warnings = Vec::new();
@@ -464,10 +474,20 @@ pub fn resolve<B: Backend + ?Sized>(
     depth: u32,
     max_nodes: usize,
 ) -> Result<Resolution, String> {
+    let search = search(backend, window, selector, depth, max_nodes)?;
+    choose(search, window, selector, nth)
+}
+
+pub(crate) fn choose(
+    search: Search,
+    window: WindowHandle,
+    selector: &str,
+    nth: Option<usize>,
+) -> Result<Resolution, String> {
     let Search {
         mut matches,
         warnings,
-    } = search(backend, window, selector, depth, max_nodes)?;
+    } = search;
     let selector = selector.trim();
     let index = match nth {
         Some(index) if index >= matches.len() => {

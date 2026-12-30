@@ -18,6 +18,8 @@
 //! thread it lands on and uninitializes it again before returning, unless the
 //! thread already had it.
 
+use std::collections::HashMap;
+
 use windows::Win32::Foundation::{HWND, POINT, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::{
@@ -45,6 +47,7 @@ use windows::core::{BSTR, IUnknown, Interface};
 
 use super::windows::{existing, to_hwnd};
 use super::{AccessibilityNode, AccessibilityTree, Error, Rect, Result, TreeRequest, WindowHandle};
+use crate::select;
 
 /// The control type names of UI Automation, as the tree reports them.
 ///
@@ -145,6 +148,14 @@ fn automation() -> Result<IUIAutomation> {
 
 /// Read the accessibility tree of the window `request` names.
 pub(super) fn tree(request: &TreeRequest) -> Result<AccessibilityTree> {
+    let _apartment = Apartment::enter()?;
+    read_tree(request, None)
+}
+
+fn read_tree(
+    request: &TreeRequest,
+    retained: Option<&mut HashMap<Vec<usize>, IUIAutomationElement>>,
+) -> Result<AccessibilityTree> {
     if request.max_nodes == 0 {
         return Err(Error::Failed(
             "max nodes must be one or more: the tree always holds the window element".to_string(),
@@ -155,7 +166,6 @@ pub(super) fn tree(request: &TreeRequest) -> Result<AccessibilityTree> {
     existing(hwnd, handle)?;
     let origin = client_origin(hwnd, handle)?;
 
-    let _apartment = Apartment::enter()?;
     let automation = automation()?;
     // SAFETY: COM is initialized on this thread, and both interfaces belong to
     // it until they drop at the end of this function.
@@ -172,6 +182,8 @@ pub(super) fn tree(request: &TreeRequest) -> Result<AccessibilityTree> {
         left: request.max_nodes,
         nodes: 0,
         truncated: false,
+        retained,
+        path: Vec::new(),
     };
     let root = read_element(&element, 0, request.depth, &mut budget, origin, &walker)?;
     Ok(AccessibilityTree {
@@ -181,8 +193,10 @@ pub(super) fn tree(request: &TreeRequest) -> Result<AccessibilityTree> {
     })
 }
 
-/// How much of the tree is left to read.
-struct Budget {
+/// The limits and optional invoke targets for this walk.
+struct Budget<'a> {
+    retained: Option<&'a mut HashMap<Vec<usize>, IUIAutomationElement>>,
+    path: Vec<usize>,
     /// Elements this read may still take.
     left: usize,
     /// Elements this read took.
@@ -196,12 +210,15 @@ fn read_element(
     element: &IUIAutomationElement,
     level: u32,
     depth: u32,
-    budget: &mut Budget,
+    budget: &mut Budget<'_>,
     origin: POINT,
     walker: &IUIAutomationTreeWalker,
 ) -> Result<AccessibilityNode> {
     budget.nodes += 1;
     budget.left -= 1;
+    if let Some(retained) = &mut budget.retained {
+        retained.insert(budget.path.clone(), element.clone());
+    }
 
     // SAFETY: every call only reads a property of the element UI Automation
     // handed this function, and a provider that refuses one is not an error:
@@ -231,6 +248,7 @@ fn read_element(
                 budget.truncated = true;
                 break;
             }
+            budget.path.push(children.len());
             children.push(read_element(
                 &current,
                 level + 1,
@@ -239,6 +257,7 @@ fn read_element(
                 origin,
                 walker,
             )?);
+            budget.path.pop();
             // SAFETY: as above.
             child = unsafe { walker.GetNextSiblingElement(&current) }.ok();
         }
@@ -248,6 +267,39 @@ fn read_element(
     }
 
     Ok(AccessibilityNode { children, ..node })
+}
+
+/// Keep the original interfaces alive until the action finishes in this apartment.
+pub(super) fn invoke_selected(
+    request: &TreeRequest,
+    selector: &str,
+    nth: Option<usize>,
+    warn: fn(&[String]),
+) -> Result<AccessibilityNode> {
+    let parsed = select::parse_selector(selector).map_err(Error::Failed)?;
+    let _apartment = Apartment::enter()?;
+    let mut retained = HashMap::new();
+    let tree = read_tree(request, Some(&mut retained))?;
+    let window = request.window;
+    let search = select::search_tree(window, selector, &parsed, &tree).map_err(Error::Failed)?;
+    let resolution = select::choose(search, window, selector, nth).map_err(Error::Failed)?;
+    warn(&resolution.warnings);
+    invoke_at(&retained, &resolution.element.path, |element| {
+        press(window.0, element)
+    })?;
+    Ok(resolution.element.node)
+}
+
+fn invoke_at<T>(
+    retained: &HashMap<Vec<usize>, T>,
+    path: &[usize],
+    press: impl FnOnce(&T) -> Result<()>,
+) -> Result<()> {
+    // Paths are only meaningful within this snapshot. Never retry a stale target.
+    let element = retained
+        .get(path)
+        .ok_or_else(|| Error::Failed("the selected element is gone, retry".to_string()))?;
+    press(element)
 }
 
 /// Press the element at `path` through its Invoke pattern, without the mouse.
@@ -277,7 +329,11 @@ pub(super) fn invoke(window: WindowHandle, path: &[usize]) -> Result<()> {
             ))
         })?;
     }
-    let label = label_of(&element);
+    press(handle, &element)
+}
+
+fn press(handle: i64, element: &IUIAutomationElement) -> Result<()> {
+    let label = label_of(element);
 
     // SAFETY: the pattern belongs to the element this call reached, and it
     // releases itself when it drops.
@@ -397,4 +453,37 @@ fn failed(handle: i64, error: impl std::fmt::Display) -> Error {
         "cannot read the accessibility tree of window {handle}: {error} \
          (the app may expose no UI Automation provider)"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invoke_keeps_the_selected_button_when_siblings_reorder() {
+        let mut live = ["original", "other"];
+        let snapshot = live;
+        let retained = HashMap::from([(vec![0], live[0]), (vec![1], live[1])]);
+        live.swap(0, 1);
+        let mut invoked = Vec::new();
+        invoke_at(&retained, &[0], |button| {
+            invoked.push(*button);
+            Ok(())
+        })
+        .unwrap();
+        assert_ne!(invoked, [live[0]]);
+        assert_eq!(invoked, [snapshot[0]]);
+    }
+
+    #[test]
+    fn stale_target_is_not_retried_on_a_replacement() {
+        let retained = HashMap::from([(vec![0], "original")]);
+        let mut attempts = Vec::new();
+        let result = invoke_at(&retained, &[0], |button| {
+            attempts.push(*button);
+            Err(Error::Failed("stale".into()))
+        });
+        assert_eq!(result, Err(Error::Failed("stale".into())));
+        assert_eq!(attempts, ["original"]);
+    }
 }

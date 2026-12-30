@@ -514,9 +514,23 @@ pub trait Backend {
     /// and at most `request.max_nodes` elements.
     fn accessibility_tree(&self, request: &TreeRequest) -> Result<AccessibilityTree>;
 
-    /// Press the element at `path` — its index path in the tree the last read
-    /// returned — through the element's Invoke pattern, without the mouse.
+    /// Press the control currently at this index path. A path is not a stable
+    /// identity across tree changes; use `invoke_selected` for selectors.
     fn invoke_element(&self, window: WindowHandle, path: &[usize]) -> Result<()>;
+
+    /// Resolve and press the same element without replaying a live index path.
+    /// Report search warnings before attempting the Invoke pattern.
+    fn invoke_selected(
+        &self,
+        _request: &TreeRequest,
+        _selector: &str,
+        _nth: Option<usize>,
+        _warn: fn(&[String]),
+    ) -> Result<AccessibilityNode> {
+        Err(Error::Failed(
+            "this backend cannot invoke a selector safely".into(),
+        ))
+    }
 }
 
 /// The backend for the OS this binary runs on.

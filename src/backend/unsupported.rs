@@ -89,6 +89,17 @@ impl Backend for UnsupportedBackend {
     fn invoke_element(&self, _window: WindowHandle, _path: &[usize]) -> Result<()> {
         unsupported()
     }
+
+    fn invoke_selected(
+        &self,
+        _request: &TreeRequest,
+        selector: &str,
+        _nth: Option<usize>,
+        _warn: fn(&[String]),
+    ) -> Result<super::AccessibilityNode> {
+        crate::select::parse_selector(selector).map_err(Error::Failed)?;
+        unsupported()
+    }
 }
 
 fn unsupported<T>() -> Result<T> {
