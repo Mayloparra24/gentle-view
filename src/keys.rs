@@ -79,12 +79,13 @@ pub fn press_chords<B: Backend + ?Sized>(
     delivery: InputDelivery,
 ) -> Result<(), String> {
     for (index, chord) in chords.iter().enumerate() {
-        backend
-            .press_key(window, *chord, delivery)
-            .map_err(|error| error.to_string())?;
-        if index + 1 < chords.len() {
+        if index == 0 {
+            backend.press_key(window, *chord, delivery)
+        } else {
             thread::sleep(CHORD_GAP);
+            backend.press_next_key(window, *chord, delivery)
         }
+        .map_err(|error| error.to_string())?;
     }
     Ok(())
 }

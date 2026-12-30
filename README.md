@@ -619,8 +619,8 @@ client area when `--at` is missing and prints the point it scrolled at. The
 target app must be DPI aware for its own messages to carry those same numbers;
 GPUI apps are, and so is `examples/test_window.rs`.
 
-Each scroll axis accepts **−17,895,697 to 17,895,697 notches**, or **−273 to
-273** with `--no-focus` (posted messages carry a signed 16-bit wheel distance).
+Each scroll axis accepts **−273 to 273 notches** with or without `--no-focus`.
+Windows delivers the wheel distance as a signed 16-bit value in both modes.
 If either axis exceeds its limit, neither is sent and the command does not
 take focus or move the cursor.
 
@@ -628,7 +628,9 @@ take focus or move the cursor.
 
 By default, input brings the window to the foreground and waits for keyboard
 focus in that window or a child. Before each cursor move and each batch of
-events, it checks both again. Mouse commands also reject covered points.
+events, it checks both again. Only the first chord of a key sequence takes
+focus; later chords stop rather than take it back. Mouse commands also reject
+covered points.
 If a check fails, the command stops with an error. Earlier events may already
 have arrived; a drag still attempts to release the button it pressed.
 

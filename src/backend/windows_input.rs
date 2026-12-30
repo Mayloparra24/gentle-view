@@ -129,7 +129,7 @@ pub(super) fn type_text(
 }
 
 pub(super) fn press_key(
-    backend: &WindowsBackend,
+    focus_backend: Option<&WindowsBackend>,
     window: WindowHandle,
     chord: KeyChord,
     delivery: InputDelivery,
@@ -138,7 +138,9 @@ pub(super) fn press_key(
     existing(hwnd, window.0)?;
     match delivery {
         InputDelivery::Focus => {
-            let hwnd = ensure_foreground(backend, window)?;
+            if let Some(backend) = focus_backend {
+                ensure_foreground(backend, window)?;
+            }
             let (virtual_key, modifiers) = resolve_chord(hwnd, window.0, chord)?;
             let held = modifier_keys(modifiers);
             let mut events = Vec::new();
@@ -305,25 +307,21 @@ fn finish_drag(
     movement.and(release())
 }
 
-fn wheel_delta(notches: i32, delivery: InputDelivery) -> Result<i32> {
+fn wheel_delta(notches: i32) -> Result<i32> {
+    // Even SendInput reaches the app as a signed 16-bit wheel distance.
     let unit = WHEEL_DELTA as i32;
-    notches
-        .checked_mul(unit)
-        .filter(|&delta| delivery == InputDelivery::Focus || i16::try_from(delta).is_ok())
-        .ok_or_else(|| {
-            let limit = match delivery {
-                InputDelivery::Focus => i32::MAX,
-                InputDelivery::PostMessage => i32::from(i16::MAX),
-            } / unit;
-            Error::Failed(format!(
-                "cannot scroll {notches} notches: each axis must be between -{limit} and {limit}"
-            ))
-        })
+    let limit = i32::from(i16::MAX) / unit;
+    if !(-limit..=limit).contains(&notches) {
+        return Err(Error::Failed(format!(
+            "cannot scroll {notches} notches: each axis must be between -{limit} and {limit}"
+        )));
+    }
+    Ok(notches * unit)
 }
 
 pub(super) fn scroll(backend: &WindowsBackend, request: &ScrollRequest) -> Result<Point> {
-    let vertical = wheel_delta(request.delta_y, request.delivery)?;
-    let horizontal = wheel_delta(request.delta_x, request.delivery)?;
+    let vertical = wheel_delta(request.delta_y)?;
+    let horizontal = wheel_delta(request.delta_x)?;
     let hwnd = to_hwnd(request.window);
     existing(hwnd, request.window.0)?;
     let point = match request.at {
@@ -813,10 +811,8 @@ mod tests {
 
     #[test]
     fn invalid_scroll_is_rejected_before_even_looking_up_the_window() {
-        for (delivery, limit) in [
-            (InputDelivery::Focus, 17_895_697),
-            (InputDelivery::PostMessage, 273),
-        ] {
+        let limit = 273;
+        for delivery in [InputDelivery::Focus, InputDelivery::PostMessage] {
             for delta in [i32::MIN, -limit - 1, limit + 1, i32::MAX] {
                 for (delta_x, delta_y) in [(delta, 1), (1, delta)] {
                     let result = WindowsBackend.scroll(&ScrollRequest {
@@ -840,14 +836,7 @@ mod tests {
     #[test]
     fn wheel_limits_preserve_direction() {
         for sign in [-1, 1] {
-            assert_eq!(
-                wheel_delta(sign * 273, InputDelivery::PostMessage),
-                Ok(sign * 32_760)
-            );
-            assert_eq!(
-                wheel_delta(sign * 17_895_697, InputDelivery::Focus),
-                Ok(sign * 2_147_483_640)
-            );
+            assert_eq!(wheel_delta(sign * 273), Ok(sign * 32_760));
         }
     }
 

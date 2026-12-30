@@ -1136,6 +1136,30 @@ fn desktop_click_outside_the_client_area_is_rejected_and_sends_nothing() {
 }
 
 #[test]
+fn desktop_next_chord_does_not_reclaim_focus() {
+    use gentle_view::backend::{InputDelivery, WindowHandle, active};
+    let _desktop = desktop_guard();
+    let (_app, target) = launch_example("gentle-view chord target");
+    let (_other, other) = launch_example("gentle-view chord other");
+    let other_id = window_id(&other);
+    assert!(run(&["focus", &other_id]).status.success());
+    let foreground = other_id.parse::<i64>().unwrap();
+    assert_eq!(foreground_window(), foreground);
+    let result = active().press_next_key(
+        WindowHandle(window_id(&target).parse().unwrap()),
+        gentle_view::keys::parse_chords("f8").unwrap()[0],
+        InputDelivery::Focus,
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("stopped being the foreground window")
+    );
+    assert_eq!(foreground_window(), foreground);
+}
+
+#[test]
 fn desktop_no_focus_input_reaches_the_window_and_keeps_the_other_foreground() {
     let _desktop = desktop_guard();
     let log = ScratchLog::new();

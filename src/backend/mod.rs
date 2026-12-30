@@ -497,6 +497,16 @@ pub trait Backend {
         delivery: InputDelivery,
     ) -> Result<()>;
 
+    /// Continue a sequence without taking back focus from a different window.
+    fn press_next_key(
+        &self,
+        window: WindowHandle,
+        chord: KeyChord,
+        delivery: InputDelivery,
+    ) -> Result<()> {
+        self.press_key(window, chord, delivery)
+    }
+
     /// Click a point inside a window's client area, in physical pixels.
     fn click(&self, request: &ClickRequest) -> Result<()>;
 

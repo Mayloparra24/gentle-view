@@ -305,7 +305,16 @@ impl Backend for WindowsBackend {
         chord: KeyChord,
         delivery: InputDelivery,
     ) -> Result<()> {
-        windows_input::press_key(self, window, chord, delivery)
+        windows_input::press_key(Some(self), window, chord, delivery)
+    }
+
+    fn press_next_key(
+        &self,
+        window: WindowHandle,
+        chord: KeyChord,
+        delivery: InputDelivery,
+    ) -> Result<()> {
+        windows_input::press_key(None, window, chord, delivery)
     }
 
     fn click(&self, request: &ClickRequest) -> Result<()> {
