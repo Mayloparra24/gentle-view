@@ -227,6 +227,64 @@ fn doctor_json_reports_the_status_of_every_capability() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn doctor_distinguishes_backend_support_from_live_readiness() {
+    let plain = run(&["doctor"]);
+    let json = run(&["doctor", "--json"]);
+    for output in [&plain, &json] {
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(stderr(output), "");
+    }
+    let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+    let scope = "Backend support only; desktop session and target window not checked.";
+    assert_eq!(report["scope"], scope);
+    assert_eq!(report["mcp_server"], "stdio");
+    let mut expected = format!(
+        "os: windows\narch: {}\nbackend: windows\nmcp_server: stdio\ncapabilities:\n",
+        std::env::consts::ARCH
+    );
+    for label in CAPABILITIES {
+        expected.push_str(&format!("  {label}: implemented\n"));
+    }
+    expected.push_str(&format!("scope: {scope}\nnext steps:\n"));
+    let steps = [
+        "Run `gentle-view windows` on the interactive desktop to find the target id.",
+        "Check the program path and run `gentle-view launch -- <program>`.",
+        "Use the current window id for `gentle-view focus <id>` or `resize`.",
+        "Restore a minimized window before running `gentle-view screenshot <id>`.",
+        "For foreground input, keep the target uncovered and leave the desktop alone.",
+        "Run `gentle-view tree <id>` to check which controls the app exposes.",
+    ];
+    for (index, step) in steps.iter().enumerate() {
+        assert_eq!(report["capabilities"][index]["next_step"], *step);
+        expected.push_str(&format!("  {}: {step}\n", CAPABILITIES[index]));
+    }
+    assert_eq!(stdout(&plain), expected);
+}
+
+// Exercise the real fallback even on Windows, where every capability is implemented.
+use gentle_view::{backend::*, select};
+#[path = "../src/backend/unsupported.rs"]
+mod unsupported;
+
+#[test]
+fn doctor_explains_unsupported_capabilities_in_both_formats() {
+    let report = gentle_view::doctor::DoctorReport::detect(&unsupported::UnsupportedBackend);
+    let text = report.render_text();
+    let json = serde_json::to_value(&report).unwrap();
+    let step = "Unsupported on this backend. Run gentle-view on an interactive Windows desktop.";
+    for (index, capability) in Capability::ALL.into_iter().enumerate() {
+        let label = capability.label();
+        assert!(text.contains(&format!("  {label}: not implemented yet\n")));
+        assert!(text.contains(&format!("  {label}: {step}\n")));
+        let entry = &json["capabilities"][index];
+        assert_eq!(entry["name"], capability.id());
+        assert_eq!(entry["status"], "not_implemented_yet");
+        assert_eq!(entry["next_step"], step);
+    }
+}
+
 #[test]
 fn help_lists_every_window_command() {
     let output = run(&["--help"]);

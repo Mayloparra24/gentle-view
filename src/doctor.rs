@@ -19,6 +19,8 @@ pub struct DoctorReport {
     pub mcp_server: &'static str,
     /// One entry per capability, in the order `doctor` prints them.
     pub capabilities: Vec<CapabilityReport>,
+    /// What the reported statuses establish, independent of the current session.
+    pub scope: &'static str,
 }
 
 /// Status of one OS capability.
@@ -27,8 +29,34 @@ pub struct CapabilityReport {
     /// Machine-readable capability id, for example `window_listing`.
     #[serde(rename = "name")]
     pub capability: Capability,
-    /// Whether the capability works on the active backend.
+    /// Whether the active backend implements this capability.
     pub status: CapabilityStatus,
+    /// How to proceed given the backend's support.
+    pub next_step: &'static str,
+}
+
+fn next_step(capability: Capability, status: CapabilityStatus) -> &'static str {
+    if status == CapabilityStatus::NotImplementedYet {
+        return "Unsupported on this backend. Run gentle-view on an interactive Windows desktop.";
+    }
+    match capability {
+        Capability::WindowListing => {
+            "Run `gentle-view windows` on the interactive desktop to find the target id."
+        }
+        Capability::Launch => "Check the program path and run `gentle-view launch -- <program>`.",
+        Capability::WindowControl => {
+            "Use the current window id for `gentle-view focus <id>` or `resize`."
+        }
+        Capability::Capture => {
+            "Restore a minimized window before running `gentle-view screenshot <id>`."
+        }
+        Capability::Input => {
+            "For foreground input, keep the target uncovered and leave the desktop alone."
+        }
+        Capability::Accessibility => {
+            "Run `gentle-view tree <id>` to check which controls the app exposes."
+        }
+    }
 }
 
 impl DoctorReport {
@@ -41,15 +69,20 @@ impl DoctorReport {
             mcp_server: "stdio",
             capabilities: Capability::ALL
                 .into_iter()
-                .map(|capability| CapabilityReport {
-                    capability,
-                    status: backend.capability_status(capability),
+                .map(|capability| {
+                    let status = backend.capability_status(capability);
+                    CapabilityReport {
+                        capability,
+                        status,
+                        next_step: next_step(capability, status),
+                    }
                 })
                 .collect(),
+            scope: "Backend support only; desktop session and target window not checked.",
         }
     }
 
-    /// Plain-text form: platform lines, then one line per capability.
+    /// Keep the platform and status lines together before the guidance.
     pub fn render_text(&self) -> String {
         let mut text = format!(
             "os: {}\narch: {}\nbackend: {}\nmcp_server: {}\ncapabilities:\n",
@@ -60,6 +93,14 @@ impl DoctorReport {
                 "  {}: {}\n",
                 report.capability.label(),
                 report.status
+            ));
+        }
+        text.push_str(&format!("scope: {}\nnext steps:\n", self.scope));
+        for report in &self.capabilities {
+            text.push_str(&format!(
+                "  {}: {}\n",
+                report.capability.label(),
+                report.next_step
             ));
         }
         text
