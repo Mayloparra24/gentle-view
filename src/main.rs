@@ -1,6 +1,8 @@
 //! `gentle-view` command line: parse the arguments, ask the active OS backend
 //! and print the answer for humans or, with `--json`, for agents.
 
+mod scenario;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -165,6 +167,13 @@ enum Command {
         #[command(flatten)]
         limits: TreeArgs,
     },
+    /// Run a JSON array of wait, assert and invoke steps against one window.
+    Scenario {
+        /// Window id, from `gentle-view windows`.
+        id: String,
+        /// Scenario file, for example examples/scenario.json.
+        file: PathBuf,
+    },
     /// Move the mouse to a point inside a window's client area.
     Hover {
         /// Window id, from `gentle-view windows`.
@@ -307,6 +316,16 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Command::Mcp => gentle_view::mcp::serve(),
+        Command::Scenario { id, file } => {
+            let handle = parse_window_id(&id)?;
+            let steps = scenario::run(backend.as_ref(), handle, &file)?;
+            if cli.json {
+                print_json(&serde_json::json!({"window_id": handle.0, "steps": steps}))
+            } else {
+                println!("id: {}\nsteps: {steps}", handle.0);
+                Ok(())
+            }
+        }
         Command::Launch { timeout, program } => {
             let (executable, args) = program
                 .split_first()
