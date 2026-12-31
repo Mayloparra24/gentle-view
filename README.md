@@ -2,27 +2,18 @@
 
 **Inspect, drive and capture Windows desktop apps without modifying them.**
 Use the CLI or an MCP client to inspect a GPUI window, interact with its
-controls and capture the result. For pull request review, the source build
-can replay the same steps on two revisions and highlight changed pixels.
+controls and capture the result. For pull request review, use the CLI to
+replay the same [scenario](docs/scenarios.md) on two revisions and highlight
+changed pixels.
 
-[Install](#install-humans) · [MCP setup](#register-the-mcp-server) · [CLI reference](#usage) · [Input safety](#how-input-checks-focus) · [Release notes](CHANGELOG.md)
+[Install](#install-humans) · [MCP setup](#register-the-mcp-server) · [CLI reference](#usage) · [Input safety](#how-input-checks-focus) · [Cooperative clicks](docs/cooperate.md)
 
-## Status
-
-| Windows x64 | What to use |
-|---|---|
-| [Published release: v0.1.0](https://github.com/Mayloparra24/gentle-view/releases/tag/v0.1.0) | Launch, list, focus, resize and capture windows; send input and inspect UI Automation elements from the CLI or MCP. |
-| [Current source](#build-from-source) (unreleased) | Adds CLI-only [scenarios](docs/scenarios.md), [cooperative clicks](docs/cooperate.md) and [PNG comparison](docs/visual-diff.md), plus expanded diagnostics and stricter input checks. |
-
-The reference below describes the current source. Check `gentle-view --help`
-for your installed commands. **Upgrading from v0.1.0?** Background shortcuts
-are now restricted to Ctrl+A on a native Edit control. See
-[how input checks focus](#how-input-checks-focus) before replaying scripts.
+Run `gentle-view --help` to see the commands available in your installation.
 
 ## Capture your first window
 
 On Windows 10 (1903+) or Windows 11 x64, download the Windows x64 ZIP from
-[v0.1.0](https://github.com/Mayloparra24/gentle-view/releases/tag/v0.1.0).
+[GitHub Releases](https://github.com/Mayloparra24/gentle-view/releases/latest).
 Extract it and open PowerShell in the folder containing `gentle-view.exe`.
 Open a test app on your interactive desktop and leave it unminimized.
 
@@ -50,7 +41,7 @@ what you can select depends on what the app exposes.
 
 ## Compare two revisions
 
-**Source CLI only.** From a trusted checkout, build with
+From a trusted checkout, build the CLI and test window with
 `cargo build --bins --examples` and follow the [PR capture guide](docs/visual-pr.md)
 to launch a fresh controls fixture from each reviewed revision. Use the same
 theme, scaling and fonts. Substitute the two window IDs below and use fresh
@@ -97,10 +88,9 @@ Actions steps, not an installed workflow.
 
 ## Install (humans)
 
-Use the [ZIP walkthrough](#capture-your-first-window) for v0.1.0 or the
-[PowerShell installer](#powershell-installer) for the latest GitHub release.
-The npm route requires a matching package on the registry. To try unreleased
-commands, [build from source](#build-from-source).
+Choose the [Windows ZIP](#capture-your-first-window), the
+[PowerShell installer](#powershell-installer), npm or a
+[build from source](#build-from-source).
 
 ### npm / npx
 
@@ -301,7 +291,7 @@ on this machine. Follow these steps in order and do not skip any.
 
 3. Verify the install.
    - Run: `gentle-view --version`
-     Expected output: `gentle-view <version>`, for example `gentle-view 0.1.0`.
+     Expected output: `gentle-view <version>`.
      If the command is not found, open a new shell, or run
      `npx -y gentle-view --version`.
    - Run: `gentle-view doctor --json`
@@ -867,8 +857,7 @@ build, observed input and capture results, and any failures or skipped checks.
 
 ## Roadmap
 
-[Scenarios](docs/scenarios.md) and [visual PR review](docs/visual-pr.md) are
-available from source. The [Windows GPUI spike](docs/spikes/windows.md)
+The [Windows GPUI validation report](docs/spikes/windows.md)
 records what was tested; locked sessions and powered-off monitors remain
 unverified. Linux (X11) and macOS are future targets, not supported backends.
 
