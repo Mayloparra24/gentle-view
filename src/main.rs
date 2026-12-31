@@ -1,6 +1,9 @@
 //! `gentle-view` command line: parse the arguments, ask the active OS backend
 //! and print the answer for humans or, with `--json`, for agents.
 
+#[cfg(windows)]
+mod agent_marker;
+mod cooperate;
 mod scenario;
 
 use std::path::PathBuf;
@@ -167,6 +170,19 @@ enum Command {
         #[command(flatten)]
         limits: TreeArgs,
     },
+    /// Press one native button and verify a new match, without taking focus.
+    Cooperate {
+        /// Window id, from `gentle-view windows`.
+        id: String,
+        /// Selector of one native button.
+        selector: String,
+        /// Must be absent before the press and present afterwards.
+        #[arg(long, value_name = "SELECTOR")]
+        expect: String,
+        /// Permit one real mouse click on the already foreground window.
+        #[arg(long)]
+        shared: bool,
+    },
     /// Run a JSON array of wait, assert and invoke steps against one window.
     Scenario {
         /// Window id, from `gentle-view windows`.
@@ -316,6 +332,21 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Command::Mcp => gentle_view::mcp::serve(),
+        Command::Cooperate {
+            id,
+            selector,
+            expect,
+            shared,
+        } => {
+            let window = parse_window_id(&id)?;
+            cooperate::run(backend.as_ref(), window, &selector, &expect, shared)?;
+            if cli.json {
+                print_json(&serde_json::json!({"window_id": window.0, "verified": true}))
+            } else {
+                println!("id: {}\nverified: true", window.0);
+                Ok(())
+            }
+        }
         Command::Scenario { id, file } => {
             let handle = parse_window_id(&id)?;
             let steps = scenario::run(backend.as_ref(), handle, &file)?;
