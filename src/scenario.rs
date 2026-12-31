@@ -1,10 +1,14 @@
 //! Validate the whole file before sending any action to the target window.
 
+mod capture;
+
 use std::fmt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use gentle_view::backend::{AccessibilityTree, Backend, TreeRequest, WindowHandle};
+use gentle_view::backend::{
+    AccessibilityTree, Backend, CaptureArea, CaptureRequest, Image, Size, TreeRequest, WindowHandle,
+};
 use gentle_view::select::{self, Selector};
 use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -13,17 +17,36 @@ use serde::{Deserialize, Deserializer};
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum Step {
     Wait {
-        selector: String,
+        selector: Target,
         state: State,
         timeout_ms: u32,
     },
     Assert {
-        selector: String,
+        selector: Target,
         state: State,
     },
     Invoke {
-        selector: String,
+        selector: Target,
     },
+    Screenshot {
+        name: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+struct Target {
+    raw: String,
+    parsed: Selector,
+}
+
+impl TryFrom<String> for Target {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<Self, String> {
+        let parsed = select::parse_selector(&raw).map_err(|e| e.to_string())?;
+        Ok(Self { raw, parsed })
+    }
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -47,7 +70,7 @@ impl fmt::Display for State {
 struct Steps;
 
 impl<'de> Visitor<'de> for Steps {
-    type Value = Vec<(Step, Selector)>;
+    type Value = Vec<Step>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("an array of scenario steps")
@@ -63,19 +86,18 @@ impl<'de> Visitor<'de> for Steps {
             else {
                 return Ok(steps);
             };
-            let selector = match &step {
-                Step::Wait { selector, .. }
-                | Step::Assert { selector, .. }
-                | Step::Invoke { selector } => selector,
-            };
-            let parsed = select::parse_selector(selector)
-                .map_err(|e| A::Error::custom(format!("step {index}: {e}")))?;
-            steps.push((step, parsed));
+            steps.push(step);
         }
     }
 }
 
-pub fn run(backend: &dyn Backend, window: WindowHandle, file: &Path) -> Result<usize, String> {
+pub fn run(
+    backend: &dyn Backend,
+    window: WindowHandle,
+    file: &Path,
+    capture_dir: Option<&Path>,
+    size: Option<Size>,
+) -> Result<usize, String> {
     let source = std::fs::read_to_string(file)
         .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
     let request = TreeRequest {
@@ -83,8 +105,10 @@ pub fn run(backend: &dyn Backend, window: WindowHandle, file: &Path) -> Result<u
         depth: select::DEFAULT_DEPTH,
         max_nodes: select::DEFAULT_MAX_NODES,
     };
-    execute(
+    execute_with_capture(
         &source,
+        capture_dir,
+        size,
         || {
             backend
                 .accessibility_tree(&request)
@@ -100,13 +124,36 @@ pub fn run(backend: &dyn Backend, window: WindowHandle, file: &Path) -> Result<u
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         },
+        |size| {
+            backend
+                .resize(window, size)
+                .map(|g| g.client_size)
+                .map_err(|e| e.to_string())
+        },
+        || {
+            let capture = backend
+                .capture(&CaptureRequest {
+                    window,
+                    area: CaptureArea::Client,
+                    timeout: Duration::from_secs(10),
+                })
+                .map_err(|e| e.to_string())?;
+            for warning in capture.warnings {
+                eprintln!("gentle-view: warning: {warning}");
+            }
+            Ok(capture.image)
+        },
     )
 }
 
-fn execute(
+fn execute_with_capture(
     source: &str,
+    capture_dir: Option<&Path>,
+    size: Option<Size>,
     mut read: impl FnMut() -> Result<AccessibilityTree, String>,
     mut invoke: impl FnMut(&str) -> Result<(), String>,
+    resize: impl FnOnce(Size) -> Result<Size, String>,
+    mut capture: impl FnMut() -> Result<Image, String>,
 ) -> Result<usize, String> {
     let mut json = serde_json::Deserializer::from_str(source);
     let steps = json.deserialize_seq(Steps).map_err(|e| e.to_string())?;
@@ -115,15 +162,23 @@ fn execute(
         return Err("scenario needs at least one step".into());
     }
 
-    for (index, (step, parsed)) in steps.iter().enumerate() {
+    let options = capture::prepare(&steps, capture_dir, size)?;
+    if let Some((_, size)) = options {
+        capture::verify("resize", size, resize(size)?)?;
+    }
+    for (index, step) in steps.iter().enumerate() {
         let result = match step {
-            Step::Invoke { selector } => invoke(selector),
-            Step::Assert { selector, state } => check(&mut read, parsed, selector, state, None),
+            Step::Invoke { selector } => invoke(&selector.raw),
+            Step::Screenshot { name } => {
+                let (dir, size) = options.expect("validated screenshot options");
+                capture().and_then(|image| capture::save(dir, size, name, image))
+            }
+            Step::Assert { selector, state } => check(&mut read, selector, state, None),
             Step::Wait {
                 selector,
                 state,
                 timeout_ms,
-            } => check(&mut read, parsed, selector, state, Some(*timeout_ms)),
+            } => check(&mut read, selector, state, Some(*timeout_ms)),
         };
         result.map_err(|cause| format!("step {}: {cause}", index + 1))?;
     }
@@ -132,15 +187,15 @@ fn execute(
 
 fn check(
     mut read: impl FnMut() -> Result<AccessibilityTree, String>,
-    parsed: &Selector,
-    selector: &str,
+    target: &Target,
     expected: &State,
     timeout_ms: Option<u32>,
 ) -> Result<(), String> {
+    let selector = &target.raw;
     let start = Instant::now();
     loop {
         let tree = read()?;
-        let found = !parsed.find(&tree.root).is_empty();
+        let found = !target.parsed.find(&tree.root).is_empty();
         if !found && tree.truncated && *expected == State::Absent {
             return Err(format!(
                 "truncated tree: cannot establish absence of {selector}"
@@ -172,7 +227,15 @@ mod tests {
     use super::*;
     use gentle_view::backend::{AccessibilityNode, Rect};
 
-    fn tree(name: &str) -> AccessibilityTree {
+    fn execute(
+        source: &str,
+        read: impl FnMut() -> Result<AccessibilityTree, String>,
+        invoke: impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<usize, String> {
+        execute_with_capture(source, None, None, read, invoke, |_| panic!(), || panic!())
+    }
+
+    pub(super) fn tree(name: &str) -> AccessibilityTree {
         AccessibilityTree {
             root: AccessibilityNode {
                 role: "Button".into(),

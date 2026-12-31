@@ -51,11 +51,9 @@ pub fn run(base: &str, head: &str, diff: &str, tolerance: u8, json: bool) -> Res
 
     let total_pixels = width * height;
     let mut changed_pixels = 0u32;
-    for (before, after) in mask
-        .rgba
-        .chunks_exact_mut(4)
-        .zip(other.rgba.chunks_exact(4))
-    {
+    let (base_pixels, _) = mask.rgba.as_chunks_mut::<4>();
+    let (head_pixels, _) = other.rgba.as_chunks::<4>();
+    for (before, after) in base_pixels.iter_mut().zip(head_pixels) {
         if before
             .iter()
             .zip(after)
