@@ -10,13 +10,18 @@ use gentle_view::backend::{Rect, WindowHandle};
 use std::time::Duration;
 
 /// Mark the center of client-relative physical bounds. Call after DPI init.
-pub fn preview(window: WindowHandle, bounds: Rect, duration: Duration) -> Result<(), String> {
+pub fn preview(
+    window: WindowHandle,
+    child: WindowHandle,
+    bounds: Rect,
+    duration: Duration,
+) -> Result<(), String> {
     #[cfg(windows)]
-    return windows::show(window, center(bounds)?, duration);
+    return windows::show(window, child, center(bounds)?, duration);
 
     #[cfg(not(windows))]
     {
-        let _ = (window, bounds, duration);
+        let _ = (window, child, bounds, duration);
         Err("agent marker requires Windows".into())
     }
 }

@@ -6,9 +6,11 @@ use windows::Win32::{
     Graphics::Gdi::ClientToScreen,
     UI::{
         Input::KeyboardAndMouse::{
-            GetLastInputInfo, INPUT, INPUT_0, INPUT_MOUSE, IsWindowEnabled, LASTINPUTINFO,
-            MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
-            MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
+            GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_MOUSE, IsWindowEnabled,
+            LASTINPUTINFO, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+            MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+            VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MBUTTON, VK_RBUTTON,
+            VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_XBUTTON1, VK_XBUTTON2,
         },
         WindowsAndMessaging::{
             GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW, GetClientRect, GetClipCursor,
@@ -44,6 +46,7 @@ pub(super) fn inspect(
     window: WindowHandle,
     node: &AccessibilityNode,
     shared: bool,
+    final_check: bool,
 ) -> Result<Button, String> {
     let unsupported = "need an enabled, visible native Button with a numeric control id";
     let id = node.automation_id.parse::<i32>().map_err(|_| unsupported)?;
@@ -93,6 +96,12 @@ pub(super) fn inspect(
             x: bounds.left + position.x,
             y: bounds.top + position.y,
         };
+        let covered = || {
+            WindowFromPoint(POINT {
+                x: screen.x,
+                y: screen.y,
+            }) != child
+        };
         let shared = if shared {
             let absolute = |pixel: i32, origin: i32, span: i32| {
                 if !(1..=65536).contains(&span) || !(0..span).contains(&(pixel - origin)) {
@@ -127,17 +136,21 @@ pub(super) fn inspect(
                 || screen.x >= clip.right
                 || screen.y < clip.top
                 || screen.y >= clip.bottom
-                || WindowFromPoint(POINT {
-                    x: screen.x,
-                    y: screen.y,
-                }) != child
+                || covered()
                 || GetForegroundWindow() != parent
                 || !GetLastInputInfo(&mut input).as_bool()
             {
                 return Err("shared click requires foreground focus, an uncovered button and observable input".into());
             }
+            if held_input(|key| GetAsyncKeyState(key.0 as i32)) {
+                return Err("shared click requires released mouse buttons and modifiers".into());
+            }
             Some((info.hwndFocus, input.dwTime, Point { x, y }))
         } else {
+            // The marker performs the initial background hit test after printing its location.
+            if final_check && covered() {
+                return Err("agent marker target is covered or off screen".into());
+            }
             None
         };
         Ok(Button {
@@ -150,11 +163,15 @@ pub(super) fn inspect(
 }
 
 impl Button {
+    pub(super) fn handle(&self) -> WindowHandle {
+        WindowHandle(self.child.0 as i64)
+    }
+
     pub(super) fn click(self, backend: &dyn Backend) -> Result<(), String> {
         let Some((_, _, Point { x, y })) = self.shared else {
             return backend
                 .click(&ClickRequest {
-                    window: WindowHandle(self.child.0 as i64),
+                    window: self.handle(),
                     position: self.position,
                     button: MouseButton::Left,
                     count: 1,
@@ -162,34 +179,135 @@ impl Button {
                 })
                 .map_err(|e| e.to_string());
         };
-        // The regular foreground backend may activate the window. Instead submit
-        // one contiguous batch without ever asking Windows to change focus.
-        let event = |dx, dy, flags| INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx,
-                    dy,
-                    dwFlags: flags,
-                    ..Default::default()
-                },
+        dispatch(x, y, |events| {
+            // SAFETY: dispatch supplies initialized mouse events.
+            unsafe { SendInput(events, size_of::<INPUT>() as i32) }
+        })
+    }
+}
+
+fn dispatch(x: i32, y: i32, mut send: impl FnMut(&[INPUT]) -> u32) -> Result<(), String> {
+    // The regular foreground backend may activate the window. Instead submit
+    // one contiguous batch without ever asking Windows to change focus.
+    let event = |dx, dy, flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                dwFlags: flags,
+                ..Default::default()
             },
-        };
-        // SAFETY: the input array contains three initialized mouse events.
-        unsafe {
-            let events = [
-                event(
-                    x,
-                    y,
-                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                ),
-                event(0, 0, MOUSEEVENTF_LEFTDOWN),
-                event(0, 0, MOUSEEVENTF_LEFTUP),
-            ];
-            if SendInput(&events, size_of::<INPUT>() as i32) != 3 {
-                return Err("incomplete mouse input".into());
-            }
+        },
+    };
+    let events = [
+        event(
+            x,
+            y,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        ),
+        event(0, 0, MOUSEEVENTF_LEFTDOWN),
+        event(0, 0, MOUSEEVENTF_LEFTUP),
+    ];
+    match send(&events) {
+        3 => Ok(()),
+        // Only this prefix left the button down. Never repeat the move or press.
+        2 if send(&events[2..]) != 1 => {
+            Err("incomplete mouse input; left button release failed".into())
         }
-        Ok(())
+        _ => Err("incomplete mouse input".into()),
+    }
+}
+
+fn held_input(mut state: impl FnMut(VIRTUAL_KEY) -> i16) -> bool {
+    [
+        VK_LBUTTON,
+        VK_RBUTTON,
+        VK_MBUTTON,
+        VK_XBUTTON1,
+        VK_XBUTTON2,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LMENU,
+        VK_RMENU,
+        VK_LWIN,
+        VK_RWIN,
+    ]
+    .into_iter()
+    .any(|key| state(key) < 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_release_an_accepted_down_and_never_replay() {
+        for (accepted, cleanup) in [(0, None), (1, None), (2, Some(1)), (2, Some(0)), (3, None)] {
+            let mut calls = 0;
+            let result = dispatch(12, 34, |events| {
+                calls += 1;
+                // SAFETY: dispatch constructs only mouse inputs.
+                let flags: Vec<_> = events
+                    .iter()
+                    .map(|e| {
+                        assert_eq!(e.r#type, INPUT_MOUSE);
+                        unsafe { e.Anonymous.mi.dwFlags }
+                    })
+                    .collect();
+                if calls == 1 {
+                    assert_eq!(
+                        flags,
+                        [
+                            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            MOUSEEVENTF_LEFTDOWN,
+                            MOUSEEVENTF_LEFTUP
+                        ]
+                    );
+                    accepted
+                } else {
+                    assert_eq!(flags, [MOUSEEVENTF_LEFTUP]);
+                    cleanup.unwrap()
+                }
+            });
+            assert_eq!(calls, 1 + usize::from(cleanup.is_some()));
+            assert_eq!(
+                result,
+                match (accepted, cleanup) {
+                    (3, _) => Ok(()),
+                    (2, Some(0)) =>
+                        Err("incomplete mouse input; left button release failed".into()),
+                    _ => Err("incomplete mouse input".into()),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn checks_only_current_mouse_buttons_and_modifiers() {
+        let keys = [
+            VK_LBUTTON,
+            VK_RBUTTON,
+            VK_MBUTTON,
+            VK_XBUTTON1,
+            VK_XBUTTON2,
+            VK_LSHIFT,
+            VK_RSHIFT,
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_LMENU,
+            VK_RMENU,
+            VK_LWIN,
+            VK_RWIN,
+        ];
+        assert!(!held_input(|key| {
+            assert!(keys.contains(&key));
+            1
+        }));
+        for held in keys {
+            assert!(held_input(|key| if key == held { i16::MIN } else { 0 }));
+        }
     }
 }

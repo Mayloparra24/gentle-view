@@ -44,21 +44,21 @@ pub fn run(
                 }
                 Ok(tree)
             },
-            |node| guard::inspect(window, node, shared),
-            |bounds| preview(window, bounds),
+            |node, final_check| guard::inspect(window, node, shared, final_check),
+            |bounds, button| preview(window, button.handle(), bounds),
             |button| button.click(backend),
         )
     }
 }
 
 #[cfg(windows)]
-fn preview(window: WindowHandle, bounds: Rect) -> Result<(), String> {
+fn preview(window: WindowHandle, child: WindowHandle, bounds: Rect) -> Result<(), String> {
     eprintln!(
         "gentle-view: preview window {} at {}",
         window.0,
         super::render_rect(bounds)
     );
-    crate::agent_marker::preview(window, bounds, std::time::Duration::from_secs(1))
+    crate::agent_marker::preview(window, child, bounds, std::time::Duration::from_secs(1))
 }
 
 #[cfg(windows)]
@@ -66,8 +66,8 @@ fn execute<T: PartialEq>(
     target: &Selector,
     expected: &Selector,
     mut read: impl FnMut() -> Result<AccessibilityTree, String>,
-    mut inspect: impl FnMut(&gentle_view::backend::AccessibilityNode) -> Result<T, String>,
-    preview: impl FnOnce(Rect) -> Result<(), String>,
+    mut inspect: impl FnMut(&gentle_view::backend::AccessibilityNode, bool) -> Result<T, String>,
+    preview: impl FnOnce(Rect, &T) -> Result<(), String>,
     send: impl FnOnce(T) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut complete = || {
@@ -78,7 +78,7 @@ fn execute<T: PartialEq>(
         Ok(tree)
     };
     let prepare = || -> Result<T, String> {
-        let mut check = || -> Result<_, String> {
+        let mut check = |final_check| -> Result<_, String> {
             let tree = complete()?;
             if !expected.find(&tree.root).is_empty() {
                 return Err("expected result already present".into());
@@ -90,12 +90,12 @@ fn execute<T: PartialEq>(
             let node = found.node.clone();
             let path = found.path.clone();
             drop(tree);
-            let button = inspect(&node)?;
+            let button = inspect(&node, final_check)?;
             Ok((node, path, button))
         };
-        let first = check()?;
-        preview(first.0.bounds)?;
-        let current = check()?;
+        let first = check(false)?;
+        preview(first.0.bounds, &first.2)?;
+        let current = check(true)?;
         if first != current {
             return Err("input activity or target changed".into());
         }
@@ -161,8 +161,8 @@ mod tests {
             &select::parse_selector("button").unwrap(),
             &select::parse_selector(r#"button[name="Saved"]"#).unwrap(),
             || reads.next().ok_or("no more reads".into()),
-            |_| Ok(input.next().unwrap()),
-            |_| Ok(()),
+            |_, _| Ok(input.next().unwrap()),
+            |_, _| Ok(()),
             |_| {
                 sent += 1;
                 Ok(())
@@ -198,7 +198,7 @@ mod tests {
         node.automation_id.clear();
         for shared in [false, true] {
             assert_eq!(
-                guard::inspect(WindowHandle(0), &node, shared)
+                guard::inspect(WindowHandle(0), &node, shared, false)
                     .err()
                     .as_deref(),
                 Some("need an enabled, visible native Button with a numeric control id")

@@ -21,13 +21,16 @@ Both modes print the window ID and client bounds to stderr, even with `--json`,
 then show a click-through cyan marker for one second. The target window must
 not be topmost. Keep the button center uncovered and on screen, even in the
 background. The marker does not raise the window or move the pointer. Visibility
-is sampled; a covered or moved center can interrupt the preview.
+is sampled. At each sample and again before dispatch, the center must hit the
+exact inspected button, not another control in the same window.
 
 `--shared` grants **one real mouse click**, moving the pointer and leaving it
 at the button. Use a controller that leaves the target already in the foreground.
 The center must be uncovered, without mouse capture, and keyboard focus must
-remain in the target. Across a one-second preview the command compares focus,
-button identity and position, and Windows' last-input timestamp. It installs no
+remain in the target. Release all mouse buttons and Shift, Ctrl, Alt and Windows
+keys. The command checks only whether these are down before preview and again
+before dispatch, without recording which are held. Across the preview it compares
+focus, button identity and position, and Windows' last-input timestamp. It installs no
 hooks and logs no typed content. Synthetic input may also pause it; timestamps
 can miss events, and Windows can't make the last check atomic with delivery.
 
@@ -42,4 +45,7 @@ rejects truncated trees (default depth 8, 2000 nodes). This verifies a UI
 transition, not its cause or a durable save; choose a specific expectation.
 A provider can omit elements. Errors go to stderr with nonzero exit status.
 After dispatch, an unverified result is **uncertain**: inspect the application,
-never automatically retry. The command never sends the click twice.
+never automatically retry. If Windows accepts just the move and button-down,
+the command tries once to release the button and reports if that fails. Even a
+successful release may complete the click, so the outcome remains uncertain.
+The command never sends the click twice.

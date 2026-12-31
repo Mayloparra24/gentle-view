@@ -8,10 +8,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GW_HWNDPREV, GWL_EXSTYLE, GetClientRect, GetTopWindow,
-    GetWindow, GetWindowLongW, HWND_TOP, IsChild, IsIconic, IsWindowVisible, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ULW_ALPHA,
-    UpdateLayeredWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
+    GetWindow, GetWindowLongW, HWND_TOP, IsIconic, IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ULW_ALPHA, UpdateLayeredWindow,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WindowFromPoint,
 };
 use windows::core::w;
 
@@ -31,11 +31,13 @@ impl Drop for Marker {
 
 pub(super) fn show(
     window: WindowHandle,
+    child: WindowHandle,
     center: (i32, i32),
     duration: Duration,
 ) -> Result<(), String> {
     let target = HWND(window.0 as *mut _);
-    let point = visible_point(target, center)?;
+    let child = HWND(child.0 as *mut _);
+    let point = visible_point(target, child, center)?;
     // Layered + transparent passes even opaque pixels through to other processes.
     // Create hidden and unowned: neither activation nor owner z-order propagation.
     // SAFETY: STATIC is a system class; there is no callback or creation data.
@@ -84,7 +86,7 @@ pub(super) fn show(
 
     let start = Instant::now();
     loop {
-        if visible_point(target, center)? != point {
+        if visible_point(target, child, center)? != point {
             return Err("agent marker target moved".into());
         }
         let remaining = duration.saturating_sub(start.elapsed());
@@ -100,7 +102,7 @@ fn topmost(hwnd: HWND) -> bool {
     unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
 }
 
-fn visible_point(target: HWND, (x, y): (i32, i32)) -> Result<POINT, String> {
+fn visible_point(target: HWND, child: HWND, (x, y): (i32, i32)) -> Result<POINT, String> {
     let mut client = RECT::default();
     let mut origin = POINT::default();
     // SAFETY: queries only; the two out parameters are live stack locals.
@@ -118,8 +120,7 @@ fn visible_point(target: HWND, (x, y): (i32, i32)) -> Result<POINT, String> {
             x: origin.x + x,
             y: origin.y + y,
         };
-        let hit = WindowFromPoint(screen);
-        if hit != target && !IsChild(target, hit).as_bool() {
+        if WindowFromPoint(screen) != child {
             return Err("agent marker target is covered or off screen".into());
         }
         Ok(screen)

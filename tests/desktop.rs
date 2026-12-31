@@ -1356,8 +1356,8 @@ mod desktop_cooperate {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GW_HWNDPREV, GetDlgItem, GetPhysicalCursorPos, GetWindow, GetWindowRect, IsWindowVisible,
-        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WindowFromPoint,
+        GW_HWNDPREV, GetDlgItem, GetPhysicalCursorPos, GetWindow, GetWindowRect, HWND_TOP,
+        IsWindowVisible, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WindowFromPoint,
     };
 
     const SAVE: &str = r#"button[name="Save"]"#;
@@ -1482,16 +1482,48 @@ mod desktop_cooperate {
         position(&front, 20);
         focus(&front);
         let result = run(&["cooperate", &id, SAVE, "--expect", SAVED, "--json"]);
+        assert_covered(&id, result);
+    }
+
+    #[test]
+    fn sibling_covering_save_during_preview_pauses_without_dispatch() {
+        let _desktop = desktop_guard();
+        let log = ScratchLog::new();
+        let (_app, _, id) = launch_controls("Sibling over Save", &["--log", log.as_arg()]);
+        let window = position(&id, 20);
+        focus(&id);
+        let args = ["cooperate", &id, SAVE, "--expect", SAVED, "--json"];
+        let result = during_preview(window, &args, |_| {
+            // SAFETY: move only our fixture's Cancel button to Save's client origin.
+            unsafe {
+                let cancel = GetDlgItem(Some(window), 1002).unwrap();
+                SetWindowPos(
+                    cancel,
+                    Some(HWND_TOP),
+                    8,
+                    8,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE,
+                )
+                .unwrap();
+            }
+        });
+        assert_covered(&id, result);
+        assert!(!log.lines().iter().any(|line| line.starts_with("command ")));
+    }
+
+    fn assert_covered(id: &str, result: CliRun) {
         assert_eq!(result.status.code(), Some(1), "{}", result.stderr);
         assert_eq!(result.stdout, "");
         assert_eq!(
             result.stderr,
             format!(
                 "{}gentle-view: paused before dispatch: agent marker target is covered or off screen; inspect and explicitly rerun to resume\n",
-                preview_line(&id)
+                preview_line(id)
             )
         );
-        let untouched = run(&["find", &id, SAVE]);
+        let untouched = run(&["find", id, SAVE]);
         assert!(untouched.status.success(), "{}", untouched.stderr);
     }
 
