@@ -28,6 +28,7 @@ today; everything else is on the [roadmap](#roadmap).
 | `gentle-view tree` | Read the UI Automation accessibility tree of a window, as an indented outline or nested JSON |
 | `gentle-view find` | Print every element a selector matches, with its bounds |
 | `gentle-view click --selector` / `invoke` | Click the middle of a matched element, or press it through its Invoke pattern |
+| `gentle-view cooperate` | [Press one native button and verify a new match](docs/cooperate.md), without global input unless `--shared` is explicit (CLI only) |
 | `gentle-view scenario` | [Replay waits, assertions and invocations](docs/scenarios.md) against one window (CLI only) |
 | `gentle-view scroll` | Scroll with the mouse wheel, at the middle of the window or at a pixel |
 | `gentle-view mcp` | Serve the same capabilities as tools over the Model Context Protocol, so an agent drives a window and gets screenshots as images |

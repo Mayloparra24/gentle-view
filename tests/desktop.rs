@@ -1349,6 +1349,208 @@ fn launch_controls(title: &str, extra: &[&str]) -> (LaunchedApp, Value, String) 
 }
 
 #[cfg(windows)]
+mod desktop_cooperate {
+    use super::*;
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GW_HWNDPREV, GetDlgItem, GetPhysicalCursorPos, GetWindow, GetWindowRect, IsWindowVisible,
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WindowFromPoint,
+    };
+
+    const SAVE: &str = r#"button[name="Save"]"#;
+    const SAVED: &str = r#"button[name="Saved"]"#;
+
+    fn position(id: &str, x: i32) -> HWND {
+        let window = HWND(id.parse::<isize>().unwrap() as *mut _);
+        // SAFETY: only reposition the fixture launched by this test.
+        unsafe {
+            SetWindowPos(
+                window,
+                None,
+                x,
+                40,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+            )
+            .unwrap();
+        }
+        window
+    }
+
+    fn focus(id: &str) {
+        let result = run(&["focus", id]);
+        assert!(result.status.success(), "{}", result.stderr);
+        assert_eq!(foreground_window(), id.parse::<i64>().unwrap());
+    }
+
+    fn cursor() -> POINT {
+        let mut point = POINT::default();
+        // SAFETY: the output points to a live local.
+        unsafe { GetPhysicalCursorPos(&mut point).unwrap() };
+        point
+    }
+
+    fn preview_line(id: &str) -> String {
+        format!("gentle-view: preview window {id} at x=8 y=8 width=88 height=26\n")
+    }
+
+    fn verified(id: &str, result: CliRun) {
+        assert_eq!(result.status.code(), Some(0), "{}", result.stderr);
+        assert_eq!(result.stderr, preview_line(id));
+        let expected = json!({"window_id": id.parse::<i64>().unwrap(), "verified": true});
+        assert_eq!(result.stdout, format!("{expected:#}\n"));
+        let saved = run(&["find", id, SAVED]);
+        assert!(saved.status.success(), "{}", saved.stderr);
+    }
+
+    // Observe the popup immediately above our fixture, not arbitrary desktop
+    // pixels. Hit-test an opaque arm rather than the marker's transparent hole.
+    fn during_preview(window: HWND, args: &[&str], observe: impl FnOnce(POINT)) -> CliRun {
+        // SAFETY: compare physical window rectangles on this test thread only.
+        let prior =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let mut bounds = RECT::default();
+        // SAFETY: query only our fixture's native Save button and its geometry.
+        let button = unsafe { GetDlgItem(Some(window), 1001).unwrap() };
+        unsafe { GetWindowRect(button, &mut bounds).unwrap() };
+        let x = (bounds.left + bounds.right) / 2;
+        let y = (bounds.top + bounds.bottom) / 2;
+        let visible = || unsafe {
+            let Ok(popup) = GetWindow(window, GW_HWNDPREV) else {
+                return false;
+            };
+            let mut rect = RECT::default();
+            IsWindowVisible(popup).as_bool()
+                && GetWindowRect(popup, &mut rect).is_ok()
+                && (rect.left, rect.top, rect.right, rect.bottom)
+                    == (x - 16, y - 16, x + 17, y + 17)
+        };
+        let before = cursor();
+        let result = thread::scope(|scope| {
+            let cli = scope.spawn(|| run(args));
+            while !cli.is_finished() && !visible() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let seen = visible();
+            if seen {
+                // SAFETY: read-only Z-order and hit tests on the fixture.
+                let popup = unsafe { GetWindow(window, GW_HWNDPREV).unwrap() };
+                assert_ne!(foreground_window(), popup.0 as i64, "marker took focus");
+                assert_eq!(unsafe { WindowFromPoint(POINT { x: x + 10, y }) }, button);
+                observe(before);
+            }
+            let result = cli.join().unwrap();
+            assert!(seen, "missing preview: {}", result.stderr);
+            assert!(!visible(), "preview remained after exit");
+            result
+        });
+        unsafe { SetThreadDpiAwarenessContext(prior) };
+        result
+    }
+
+    #[test]
+    fn background_save_preserves_foreground_and_pointer() {
+        let _desktop = desktop_guard();
+        let (_app, _, id) = launch_controls("Cooperative Save", &[]);
+        let window = position(&id, 20);
+        let (_other, launched) = launch_example("Cooperative foreground");
+        let front = window_id(&launched);
+        position(&front, 360);
+        focus(&front);
+        let before = cursor();
+        let args = ["cooperate", &id, SAVE, "--expect", SAVED, "--json"];
+        let result = during_preview(window, &args, |physical_before| {
+            assert_eq!(foreground_window(), front.parse::<i64>().unwrap());
+            assert_eq!(cursor(), physical_before);
+        });
+        assert_eq!(foreground_window(), front.parse::<i64>().unwrap());
+        assert_eq!(cursor(), before);
+        verified(&id, result);
+    }
+
+    #[test]
+    fn covered_button_pauses_without_dispatch() {
+        let _desktop = desktop_guard();
+        let (_app, _, id) = launch_controls("Covered Save", &[]);
+        position(&id, 20);
+        let (_other, launched) = launch_example("Covering Save");
+        let front = window_id(&launched);
+        position(&front, 20);
+        focus(&front);
+        let result = run(&["cooperate", &id, SAVE, "--expect", SAVED, "--json"]);
+        assert_eq!(result.status.code(), Some(1), "{}", result.stderr);
+        assert_eq!(result.stdout, "");
+        assert_eq!(
+            result.stderr,
+            format!(
+                "{}gentle-view: paused before dispatch: agent marker target is covered or off screen; inspect and explicitly rerun to resume\n",
+                preview_line(&id)
+            )
+        );
+        let untouched = run(&["find", &id, SAVE]);
+        assert!(untouched.status.success(), "{}", untouched.stderr);
+    }
+
+    #[test]
+    fn shared_activity_pauses_until_explicit_rerun() {
+        let _desktop = desktop_guard();
+        let (_app, _, id) = launch_controls("Cooperative shared Save", &[]);
+        let window = position(&id, 20);
+        focus(&id);
+        let args = [
+            "cooperate",
+            &id,
+            SAVE,
+            "--expect",
+            SAVED,
+            "--json",
+            "--shared",
+        ];
+        let moved = run(&["hover", &id, "180", "180"]);
+        assert!(moved.status.success(), "{}", moved.stderr);
+        let result = during_preview(window, &args, |_| {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+            };
+            // SetCursorPos alone need not advance the Windows last-input time.
+            // Send one small mouse movement over the empty fixture client area.
+            let movement = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 1,
+                        dwFlags: MOUSEEVENTF_MOVE,
+                        ..Default::default()
+                    },
+                },
+            };
+            assert_eq!(foreground_window(), id.parse::<i64>().unwrap());
+            // SAFETY: the event array is initialized; check the recipient first.
+            unsafe {
+                assert_eq!(WindowFromPoint(cursor()), window);
+                assert_eq!(SendInput(&[movement], size_of::<INPUT>() as i32), 1);
+            }
+        });
+        assert_eq!(result.status.code(), Some(1), "{}", result.stderr);
+        assert_eq!(result.stdout, "");
+        assert_eq!(
+            result.stderr,
+            format!(
+                "{}gentle-view: paused before dispatch: input activity or target changed; inspect and explicitly rerun to resume\n",
+                preview_line(&id)
+            )
+        );
+        let untouched = run(&["find", &id, SAVE]);
+        assert!(untouched.status.success(), "{}", untouched.stderr);
+        verified(&id, run(&args));
+    }
+}
+
+#[cfg(windows)]
 #[test]
 fn desktop_no_focus_select_all_in_an_explicit_edit_via_cli_and_mcp() {
     use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
