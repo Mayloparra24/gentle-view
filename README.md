@@ -1,50 +1,79 @@
 # gentle-view
 
-Review the visual changes of a pull request without clicking through the app
-yourself: `gentle-view` launches any unmodified GPUI desktop app, drives it from
-the outside (keyboard, mouse, accessibility tree) and captures screenshots, so an
-agent can compare what the UI looks like before and after a change. The target
-app needs no crate, feature flag or code change — the tool sits outside it, like
-Playwright does for the web.
+**Inspect, drive and capture Windows desktop apps without modifying them.**
+Use the CLI or an MCP client to inspect a GPUI window, interact with its
+controls and capture the result. For pull request review, the source build
+can replay the same steps on two revisions and highlight changed pixels.
+
+[Install](#install-humans) · [MCP setup](#register-the-mcp-server) · [CLI reference](#usage) · [Input safety](#how-input-checks-focus) · [Release notes](CHANGELOG.md)
 
 ## Status
 
-Early. Windows only. The commands documented below are the ones that exist
-today; everything else is on the [roadmap](#roadmap).
-
-| What exists today | What it does |
+| Windows x64 | What to use |
 |---|---|
-| `gentle-view --version` | Print the version |
-| `gentle-view --help` | Print the available commands |
-| `gentle-view doctor` / `doctor --json` | Report the OS, the CPU architecture, the active OS backend and the status of each capability |
-| `gentle-view windows` | List the visible top-level windows with their id, pid, process name, title and bounds |
-| `gentle-view launch` | Start a program and print the first window it opens |
-| `gentle-view focus` | Bring a window to the foreground |
-| `gentle-view resize` | Set the client area of a window to an exact size |
-| `gentle-view screenshot` | Capture a window as a PNG file with Windows Graphics Capture |
-| `gentle-view type` | Type Unicode text into a window, independent of the keyboard layout |
-| `gentle-view key` | Press a key, a shortcut (`ctrl+shift+p`) or a sequence of shortcuts |
-| `gentle-view click` / `hover` / `drag` | Click, move and drag at a client-area pixel, with any mouse button |
-| `gentle-view tree` | Read the UI Automation accessibility tree of a window, as an indented outline or nested JSON |
-| `gentle-view find` | Print every element a selector matches, with its bounds |
-| `gentle-view click --selector` / `invoke` | Click the middle of a matched element, or press it through its Invoke pattern |
-| `gentle-view cooperate` | [Press one native button and verify a new match](docs/cooperate.md), without global input unless `--shared` is explicit (CLI only) |
-| `gentle-view scenario` | [Replay waits, assertions and invocations](docs/scenarios.md) against one window (CLI only) |
-| `gentle-view scroll` | Scroll with the mouse wheel, at the middle of the window or at a pixel |
-| `gentle-view mcp` | Serve the same capabilities as tools over the Model Context Protocol, so an agent drives a window and gets screenshots as images |
+| [Published release: v0.1.0](https://github.com/Mayloparra24/gentle-view/releases/tag/v0.1.0) | Launch, list, focus, resize and capture windows; send input and inspect UI Automation elements from the CLI or MCP. |
+| [Current source](#build-from-source) (unreleased) | Adds CLI-only [scenarios](docs/scenarios.md), [cooperative clicks](docs/cooperate.md) and [PNG comparison](docs/visual-diff.md), plus expanded diagnostics and stricter input checks. |
 
-On Windows, `doctor` reports every capability as implemented. What a window's accessibility
-tree actually holds depends on how much the app annotates: a GPUI app built with
-AccessKit exposes its widgets, while a build without it may expose a single
-pane. The tool reads what the app exposes and never asks it to cooperate, so the
-[notes below](#read-the-accessibility-tree-and-act-on-an-element) are worth
-reading before a selector is written.
+The reference below describes the current source. Check `gentle-view --help`
+for your installed commands. **Upgrading from v0.1.0?** Background shortcuts
+are now restricted to Ctrl+A on a native Edit control. See
+[how input checks focus](#how-input-checks-focus) before replaying scripts.
 
-The spike that measures all of this against a real GPUI app — a window, exact
-sizes, screenshots while covered, typing, shortcuts, `--no-focus`, selectors,
-`invoke` and the accessibility tree — is recorded in
-[`docs/spikes/windows.md`](docs/spikes/windows.md), together with what does not
-work there.
+## Capture your first window
+
+On Windows 10 (1903+) or Windows 11 x64, download the Windows x64 ZIP from
+[v0.1.0](https://github.com/Mayloparra24/gentle-view/releases/tag/v0.1.0).
+Extract it and open PowerShell in the folder containing `gentle-view.exe`.
+Open a test app on your interactive desktop and leave it unminimized.
+
+```powershell
+.\gentle-view.exe --version
+.\gentle-view.exe doctor
+.\gentle-view.exe windows
+```
+
+Find the app by title and process. Replace `131072` with its current **id**,
+not its pid. Choose a new output path.
+
+```powershell
+.\gentle-view.exe screenshot 131072 -o first.png
+```
+
+Open `first.png` to check the client area against the dimensions printed by
+the command. Capture works behind other windows. If you need to find a
+control, [inspect the tree](#read-the-accessibility-tree-and-act-on-an-element):
+what you can select depends on what the app exposes.
+
+> **Use a test desktop for input.** Foreground commands can move the real
+> pointer and send keys to another app if focus changes. Leave the desktop
+> alone during input. Check screenshots for sensitive information before sharing.
+
+## Compare two revisions
+
+**Source CLI only.** From a trusted checkout, build with
+`cargo build --bins --examples` and follow the [PR capture guide](docs/visual-pr.md)
+to launch a fresh controls fixture from each reviewed revision. Use the same
+theme, scaling and fonts. Substitute the two window IDs below and use fresh
+output paths. The [scenario](examples/visual-scenario.json) invokes **Save**,
+waits for **Saved** and captures that state at 640×480 physical pixels.
+
+```powershell
+$gv = ".\target\debug\gentle-view.exe"
+& $gv scenario 131072 examples/visual-scenario.json --capture-dir base --size 640x480 --json
+& $gv scenario 262144 examples/visual-scenario.json --capture-dir head --size 640x480 --json
+& $gv diff base/saved.png head/saved.png --output diff.png --tolerance 5 --json
+```
+
+`diff.png` is a transparent mask. A pixel turns magenta if any RGBA channel
+changes by **more than 5**. Compare equal-size RGBA8 PNGs; no desktop is
+needed for this step. Differences still exit 0. Use `changed_pixels` or
+`changed_percent` for your own review policy. See the [diff guide](docs/visual-diff.md)
+for limits and errors.
+
+For a linked report instead, run the [PowerShell example](docs/visual-pr.md#compare-and-read-the-report)
+on fresh captures **before** creating a mask. It uses tolerance 0 and writes
+`diff.png`, `report.md` and `result.json`. The guide includes optional GitHub
+Actions steps, not an installed workflow.
 
 ## Requirements
 
@@ -68,10 +97,10 @@ work there.
 
 ## Install (humans)
 
-The Windows binary is built and published by CI from the first tagged release
-on. **No release has been published yet**, so the npm package and the PowerShell
-installer below start working as soon as the first `v*` tag is pushed; until
-then, use [Build from source](#build-from-source).
+Use the [ZIP walkthrough](#capture-your-first-window) for v0.1.0 or the
+[PowerShell installer](#powershell-installer) for the latest GitHub release.
+The npm route requires a matching package on the registry. To try unreleased
+commands, [build from source](#build-from-source).
 
 ### npm / npx
 
@@ -202,7 +231,9 @@ set.
 
 ### Build from source
 
-For contributors, and for a machine without npm or PowerShell 5. First check
+To use the current checkout, run `cargo install --path . --locked` from its
+root with the MSVC prerequisites above. For installation from the default
+GitHub branch instead, first check
 which toolchain you are on:
 
 ```bash
@@ -256,7 +287,7 @@ Install the CLI `gentle-view` from https://github.com/Mayloparra24/gentle-view
 on this machine. Follow these steps in order and do not skip any.
 
 1. Check the platform.
-   - This tool supports Windows 10 (1903+) and Windows 11 only.
+   - Require Windows x64 (Windows 10 1903+ or Windows 11); otherwise stop.
    - On Linux or macOS, stop here and report that the platform is unsupported.
 
 2. Install the prebuilt binary. npm first.
@@ -264,10 +295,9 @@ on this machine. Follow these steps in order and do not skip any.
      `npm install -g gentle-view`
    - If Node.js is missing or older, use the PowerShell installer instead:
      `powershell -ExecutionPolicy ByPass -c "irm https://github.com/Mayloparra24/gentle-view/releases/latest/download/gentle-view-installer.ps1 | iex"`
-   - The project is early: no release is published yet, so both paths can fail
-     with a 404 or `No matching version found` until the first tag is pushed.
-     In that case go to step 5 and build from source. Report which path failed
-     and its exact error.
+   - If a package or download is unavailable, report the exact error and ask
+     before switching to the GitHub source build in step 5. It may include
+     unreleased changes.
 
 3. Verify the install.
    - Run: `gentle-view --version`
@@ -299,7 +329,7 @@ on this machine. Follow these steps in order and do not skip any.
    - Do not install a wrapper, a proxy or a different server for this: the CLI
      serves it with its own `mcp` subcommand.
 
-5. Fallback, only if step 2 failed: build from source.
+5. Fallback, only with approval after step 2 failed: build from source.
    - Run `rustc --version` and `cargo --version`. If either is missing, install
      Rust with `winget install --id Rustlang.Rustup`, open a new shell and
      re-run.
@@ -329,11 +359,10 @@ on this machine. Follow these steps in order and do not skip any.
 
 ## Use it from an AI agent (MCP)
 
-`gentle-view mcp` is the same tool as a [Model Context Protocol](https://modelcontextprotocol.io)
-server over stdio: an agent gets the commands as tools, and a screenshot comes
-back as an image it can look at instead of a path it has to open. Asking an
-agent to review the visual changes of a PR means one conversation, not a list of
-shell commands to copy.
+`gentle-view mcp` serves window tools over stdio using the
+[Model Context Protocol](https://modelcontextprotocol.io). An agent receives
+screenshots as images. Run `doctor`, `scenario`, `cooperate` and `diff` from
+the CLI, not as MCP tools.
 
 Register it once, in whatever client you use: every client that speaks stdio
 MCP runs the same server. The command is `npx` and the arguments are `-y`,
@@ -346,7 +375,7 @@ The MCP server adds no state of its own: it starts when the client starts it and
 drives whatever window you point it at, so there is nothing else to configure.
 `gentle-view doctor` reports it as `mcp_server: stdio`.
 
-The tools are the commands, with the same arguments and the same window ids:
+Use the same window IDs as the CLI, with these tool names and JSON arguments:
 
 | Tool | What it does |
 |---|---|
@@ -395,8 +424,8 @@ say go to stderr, as an MCP client expects.
 
 ## Usage
 
-Every command accepts the global `--json` flag, which prints the answer as JSON
-(one object, or one array for `windows`) so an agent can parse the result.
+Use the global `--json` flag for machine-readable command results (one object,
+or an array for `windows`). The `mcp` server uses its own stdio protocol.
 
 ```bash
 # What platform is this, and what does the backend support?
@@ -540,8 +569,8 @@ gentle-view screenshot 131072 --json           # path, width, height, window_id,
 ```
 
 `screenshot` asks Windows Graphics Capture for the window, which is what makes it
-work **while the window is behind other windows**: an agent can drive an app
-without bringing it to the front and taking the focus from what you are doing.
+work **while the window is behind other windows** without taking focus.
+That applies to capture, not to foreground input.
 The capture stays in memory as pixels and is written as one PNG, so the same
 capture feeds the MCP server later. Text output is the file and its size:
 
@@ -810,7 +839,7 @@ cannot change:
 cargo test
 ```
 
-The unit, CLI and MCP tests run anywhere: `tests/mcp.rs` starts
+The unit, CLI and MCP tests need no interactive desktop: `tests/mcp.rs` starts
 `gentle-view mcp` and speaks the protocol over its standard input and output,
 like an MCP client does. The desktop tests (`tests/desktop.rs`) need an
 interactive Windows desktop: they start `examples/test_window`, a bare Win32
@@ -822,7 +851,7 @@ line and through the MCP tools.
 
 Every test kills the app it started, even when it fails, every `gentle-view` call
 has a 60 second deadline, and the group runs one test at a time because a desktop
-has one foreground window and one mouse cursor. A headless machine skips the
+has one foreground window and one mouse cursor. On a headless machine, skip the
 group: `cargo test --test cli`, or `cargo test -- --skip desktop_`.
 
 CI (`.github/workflows/ci.yml`) runs on every pull request and on `main`, on a
@@ -838,18 +867,10 @@ build, observed input and capture results, and any failures or skipped checks.
 
 ## Roadmap
 
-Windows, in order:
-
-1. Validate on a real GPUI app what only a bare Win32 window has shown so far:
-   input, capture, the experimental `--no-focus` delivery, and how much of the UI
-   its accessibility tree exposes. Done for GPUI at zed revision `1d029c5`, with
-   the results and the gaps in [`docs/spikes/windows.md`](docs/spikes/windows.md);
-   what is still open there is a locked session and a monitor that is off.
-
-After that:
-
-2. Scenarios and a base-vs-head visual diff for PR review.
-3. Linux (X11) and then macOS, behind the same `Backend` trait.
+[Scenarios](docs/scenarios.md) and [visual PR review](docs/visual-pr.md) are
+available from source. The [Windows GPUI spike](docs/spikes/windows.md)
+records what was tested; locked sessions and powered-off monitors remain
+unverified. Linux (X11) and macOS are future targets, not supported backends.
 
 ## License
 
