@@ -1486,7 +1486,32 @@ mod desktop_cooperate {
     }
 
     #[test]
+    fn foreground_takeover_interrupts_background_save() {
+        let _desktop = desktop_guard();
+        let log = ScratchLog::new();
+        let (_app, _, id) = launch_controls("Interrupted Save", &["--log", log.as_arg()]);
+        let window = position(&id, 20);
+        let (_other, launched) = launch_example("Initial foreground");
+        let front = window_id(&launched);
+        position(&front, 360);
+        focus(&front);
+        let args = ["cooperate", &id, SAVE, "--expect", SAVED, "--json"];
+        let result = during_preview(window, &args, |_| {
+            focus(&id);
+            thread::sleep(Duration::from_millis(100));
+            focus(&front);
+        });
+        assert_activity(&id, result);
+        assert!(!log.lines().iter().any(|line| line.starts_with("command ")));
+    }
+
+    #[test]
     fn sibling_covering_save_during_preview_pauses_without_dispatch() {
+        check_sibling(false);
+        check_sibling(true);
+    }
+
+    fn check_sibling(disabled: bool) {
         let _desktop = desktop_guard();
         let log = ScratchLog::new();
         let (_app, _, id) = launch_controls("Sibling over Save", &["--log", log.as_arg()]);
@@ -1497,6 +1522,13 @@ mod desktop_cooperate {
             // SAFETY: move only our fixture's Cancel button to Save's client origin.
             unsafe {
                 let cancel = GetDlgItem(Some(window), 1002).unwrap();
+                if disabled {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                        EnableWindow, IsWindowEnabled,
+                    };
+                    let _ = EnableWindow(cancel, false);
+                    assert!(!IsWindowEnabled(cancel).as_bool());
+                }
                 SetWindowPos(
                     cancel,
                     Some(HWND_TOP),
@@ -1567,18 +1599,22 @@ mod desktop_cooperate {
                 assert_eq!(SendInput(&[movement], size_of::<INPUT>() as i32), 1);
             }
         });
+        assert_activity(&id, result);
+        verified(&id, run(&args));
+    }
+
+    fn assert_activity(id: &str, result: CliRun) {
         assert_eq!(result.status.code(), Some(1), "{}", result.stderr);
         assert_eq!(result.stdout, "");
         assert_eq!(
             result.stderr,
             format!(
                 "{}gentle-view: paused before dispatch: input activity or target changed; inspect and explicitly rerun to resume\n",
-                preview_line(&id)
+                preview_line(id)
             )
         );
-        let untouched = run(&["find", &id, SAVE]);
+        let untouched = run(&["find", id, SAVE]);
         assert!(untouched.status.success(), "{}", untouched.stderr);
-        verified(&id, run(&args));
     }
 }
 

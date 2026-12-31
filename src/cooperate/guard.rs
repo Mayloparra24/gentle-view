@@ -16,7 +16,7 @@ use windows::Win32::{
             GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW, GetClientRect, GetClipCursor,
             GetDlgItem, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowRect,
             GetWindowThreadProcessId, IsChild, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN,
-            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
         },
     },
 };
@@ -26,7 +26,27 @@ pub(super) struct Button {
     child: HWND,
     position: Point,
     screen: Point,
-    shared: Option<(HWND, u32, Point)>,
+    shared: Option<(HWND, Point)>,
+    activity: Option<u32>,
+}
+
+fn activity(foreground: bool, stamp: u32) -> Option<u32> {
+    foreground.then_some(stamp)
+}
+
+fn sample(parent: HWND) -> Result<Option<u32>, String> {
+    let mut input = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the timestamp query writes only to the initialized local.
+    unsafe {
+        let foreground = GetForegroundWindow() == parent;
+        if foreground && !GetLastInputInfo(&mut input).as_bool() {
+            return Err("cannot observe target input".into());
+        }
+        Ok(activity(foreground, input.dwTime))
+    }
 }
 
 pub(super) fn owner(window: WindowHandle) -> Result<(u32, u32), String> {
@@ -97,10 +117,18 @@ pub(super) fn inspect(
             y: bounds.top + position.y,
         };
         let covered = || {
-            WindowFromPoint(POINT {
-                x: screen.x,
-                y: screen.y,
-            }) != child
+            !crate::agent_marker::uncovered(
+                parent,
+                child,
+                POINT {
+                    x: b.x + position.x,
+                    y: b.y + position.y,
+                },
+                POINT {
+                    x: screen.x,
+                    y: screen.y,
+                },
+            )
         };
         let shared = if shared {
             let absolute = |pixel: i32, origin: i32, span: i32| {
@@ -123,10 +151,6 @@ pub(super) fn inspect(
                 cbSize: size_of::<GUITHREADINFO>() as u32,
                 ..Default::default()
             };
-            let mut input = LASTINPUTINFO {
-                cbSize: size_of::<LASTINPUTINFO>() as u32,
-                ..Default::default()
-            };
             let mut clip = RECT::default();
             if GetGUIThreadInfo(thread, &mut info).is_err()
                 || !info.hwndCapture.is_invalid()
@@ -137,15 +161,13 @@ pub(super) fn inspect(
                 || screen.y < clip.top
                 || screen.y >= clip.bottom
                 || covered()
-                || GetForegroundWindow() != parent
-                || !GetLastInputInfo(&mut input).as_bool()
             {
                 return Err("shared click requires foreground focus, an uncovered button and observable input".into());
             }
             if held_input(|key| GetAsyncKeyState(key.0 as i32)) {
                 return Err("shared click requires released mouse buttons and modifiers".into());
             }
-            Some((info.hwndFocus, input.dwTime, Point { x, y }))
+            Some((info.hwndFocus, Point { x, y }))
         } else {
             // The marker performs the initial background hit test after printing its location.
             if final_check && covered() {
@@ -153,22 +175,37 @@ pub(super) fn inspect(
             }
             None
         };
+        let activity = sample(parent)?;
+        if shared.is_some() && activity.is_none() {
+            return Err(
+                "shared click requires foreground focus, an uncovered button and observable input"
+                    .into(),
+            );
+        }
         Ok(Button {
             child,
             position,
             screen,
+            activity,
             shared,
         })
     }
 }
 
 impl Button {
+    pub(super) fn check_activity(&self, window: WindowHandle) -> Result<(), String> {
+        if sample(HWND(window.0 as _))? != self.activity {
+            return Err("input activity or target changed".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn handle(&self) -> WindowHandle {
         WindowHandle(self.child.0 as i64)
     }
 
     pub(super) fn click(self, backend: &dyn Backend) -> Result<(), String> {
-        let Some((_, _, Point { x, y })) = self.shared else {
+        let Some((_, Point { x, y })) = self.shared else {
             return backend
                 .click(&ClickRequest {
                     window: self.handle(),
@@ -242,6 +279,23 @@ fn held_input(mut state: impl FnMut(VIRTUAL_KEY) -> i16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_nearest_monitor_fallback_for_offscreen_points() {
+        assert!(!crate::agent_marker::on_monitor(POINT {
+            x: i32::MAX,
+            y: i32::MAX
+        }));
+    }
+
+    #[test]
+    fn background_watches_only_target_activity() {
+        let other = activity(false, 1);
+        assert_eq!(other, activity(false, 2));
+        let target = activity(true, 1);
+        assert_ne!(other, target);
+        assert_ne!(target, activity(true, 2));
+    }
 
     #[test]
     fn only_release_an_accepted_down_and_never_replay() {

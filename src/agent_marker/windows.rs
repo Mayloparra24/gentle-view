@@ -4,14 +4,14 @@ use gentle_view::backend::WindowHandle;
 use windows::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, ClientToScreen, CreateBitmap, CreateCompatibleDC,
-    DeleteDC, DeleteObject, SelectObject,
+    DeleteDC, DeleteObject, MONITOR_DEFAULTTONULL, MonitorFromPoint, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GW_HWNDPREV, GWL_EXSTYLE, GetClientRect, GetTopWindow,
-    GetWindow, GetWindowLongW, HWND_TOP, IsIconic, IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ULW_ALPHA, UpdateLayeredWindow,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    WindowFromPoint,
+    CWP_SKIPINVISIBLE, ChildWindowFromPointEx, CreateWindowExW, DestroyWindow, GW_HWNDPREV,
+    GWL_EXSTYLE, GetClientRect, GetTopWindow, GetWindow, GetWindowLongW, HWND_TOP, IsIconic,
+    IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetWindowPos, ULW_ALPHA, UpdateLayeredWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
 };
 use windows::core::w;
 
@@ -34,9 +34,11 @@ pub(super) fn show(
     child: WindowHandle,
     center: (i32, i32),
     duration: Duration,
+    check: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     let target = HWND(window.0 as *mut _);
     let child = HWND(child.0 as *mut _);
+    check()?;
     let point = visible_point(target, child, center)?;
     // Layered + transparent passes even opaque pixels through to other processes.
     // Create hidden and unowned: neither activation nor owner z-order propagation.
@@ -86,6 +88,7 @@ pub(super) fn show(
 
     let start = Instant::now();
     loop {
+        check()?;
         if visible_point(target, child, center)? != point {
             return Err("agent marker target moved".into());
         }
@@ -120,10 +123,24 @@ fn visible_point(target: HWND, child: HWND, (x, y): (i32, i32)) -> Result<POINT,
             x: origin.x + x,
             y: origin.y + y,
         };
-        if WindowFromPoint(screen) != child {
+        if !uncovered(target, child, POINT { x, y }, screen) {
             return Err("agent marker target is covered or off screen".into());
         }
         Ok(screen)
+    }
+}
+
+pub(crate) fn on_monitor(screen: POINT) -> bool {
+    // SAFETY: read-only physical monitor lookup, with no nearest-monitor fallback.
+    unsafe { !MonitorFromPoint(screen, MONITOR_DEFAULTTONULL).is_invalid() }
+}
+
+pub(crate) fn uncovered(parent: HWND, child: HWND, client: POINT, screen: POINT) -> bool {
+    // SAFETY: read-only hit tests. WindowFromPoint alone skips disabled siblings.
+    unsafe {
+        on_monitor(screen)
+            && ChildWindowFromPointEx(parent, client, CWP_SKIPINVISIBLE) == child
+            && WindowFromPoint(screen) == child
     }
 }
 

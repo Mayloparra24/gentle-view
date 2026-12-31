@@ -5,6 +5,10 @@
 #[cfg(windows)]
 #[path = "agent_marker/windows.rs"]
 mod windows;
+#[cfg(all(windows, test))]
+pub(crate) use windows::on_monitor;
+#[cfg(windows)]
+pub(crate) use windows::uncovered;
 
 use gentle_view::backend::{Rect, WindowHandle};
 use std::time::Duration;
@@ -15,13 +19,14 @@ pub fn preview(
     child: WindowHandle,
     bounds: Rect,
     duration: Duration,
+    check: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     #[cfg(windows)]
-    return windows::show(window, child, center(bounds)?, duration);
+    return windows::show(window, child, center(bounds)?, duration, check);
 
     #[cfg(not(windows))]
     {
-        let _ = (window, child, bounds, duration);
+        let _ = (window, child, bounds, duration, check);
         Err("agent marker requires Windows".into())
     }
 }

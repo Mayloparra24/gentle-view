@@ -22,7 +22,14 @@ then show a click-through cyan marker for one second. The target window must
 not be topmost. Keep the button center uncovered and on screen, even in the
 background. The marker does not raise the window or move the pointer. Visibility
 is sampled. At each sample and again before dispatch, the center must hit the
-exact inspected button, not another control in the same window.
+exact inspected button on a physical monitor. Gaps between monitors and visible
+siblings covering the center (even disabled controls) cause a pause.
+
+In default mode, the command samples whether the target is in the foreground
+during preview and checks again before dispatch. A change in that status or
+a new last-input timestamp while the target is foreground pauses the action.
+Input in other apps is ignored while the target stays in the background.
+Brief switches between samples can go undetected.
 
 `--shared` grants **one real mouse click**, moving the pointer and leaving it
 at the button. Use a controller that leaves the target already in the foreground.

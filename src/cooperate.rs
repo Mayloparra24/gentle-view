@@ -45,20 +45,26 @@ pub fn run(
                 Ok(tree)
             },
             |node, final_check| guard::inspect(window, node, shared, final_check),
-            |bounds, button| preview(window, button.handle(), bounds),
+            |bounds, button| preview(window, button, bounds),
             |button| button.click(backend),
         )
     }
 }
 
 #[cfg(windows)]
-fn preview(window: WindowHandle, child: WindowHandle, bounds: Rect) -> Result<(), String> {
+fn preview(window: WindowHandle, button: &guard::Button, bounds: Rect) -> Result<(), String> {
     eprintln!(
         "gentle-view: preview window {} at {}",
         window.0,
         super::render_rect(bounds)
     );
-    crate::agent_marker::preview(window, child, bounds, std::time::Duration::from_secs(1))
+    crate::agent_marker::preview(
+        window,
+        button.handle(),
+        bounds,
+        std::time::Duration::from_secs(1),
+        || button.check_activity(window),
+    )
 }
 
 #[cfg(windows)]
