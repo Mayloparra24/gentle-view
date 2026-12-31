@@ -5,6 +5,7 @@
 mod agent_marker;
 mod cooperate;
 mod scenario;
+mod visual_diff;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -77,6 +78,17 @@ enum Command {
         id: String,
         /// Client size as <width>x<height>, for example 1280x720.
         size: String,
+    },
+    /// Compare two equal-size RGBA8 screenshots without a desktop.
+    Diff {
+        base: String,
+        head: String,
+        /// Write the highlighted pixels to a new PNG file.
+        #[arg(long, value_name = "PNG")]
+        output: String,
+        /// Ignore absolute changes up to this value in each RGBA channel.
+        #[arg(long, default_value_t = 0, value_name = "0..255")]
+        tolerance: u8,
     },
     /// Capture a window as a PNG file.
     Screenshot {
@@ -405,6 +417,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         }
+        Command::Diff {
+            base,
+            head,
+            output,
+            tolerance,
+        } => visual_diff::run(&base, &head, &output, tolerance, cli.json),
         Command::Screenshot {
             id,
             output,
