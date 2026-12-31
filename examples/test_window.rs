@@ -139,7 +139,16 @@ fn windows_main() -> ExitCode {
             WM_COMMAND => {
                 let id = (wparam.0 & 0xffff) as i32;
                 match id {
-                    SAVE_ID => log_line("command save"),
+                    SAVE_ID => {
+                        use windows::Win32::UI::WindowsAndMessaging::SetDlgItemTextW;
+                        // SAFETY: this thread owns the parent and its Save button.
+                        let result =
+                            unsafe { SetDlgItemTextW(hwnd, SAVE_ID, windows::core::w!("Saved")) };
+                        if let Err(error) = result {
+                            eprintln!("test_window: cannot update Save: {error}");
+                        }
+                        log_line("command save");
+                    }
                     CANCEL_ID => log_line("command cancel"),
                     CHECK_ID => log_line("command enable"),
                     other => log_line(&format!("command id={other}")),

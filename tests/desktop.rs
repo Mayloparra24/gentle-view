@@ -197,6 +197,46 @@ fn window_id(launched: &Value) -> String {
         .to_string()
 }
 
+#[test]
+fn desktop_scenario_replays_the_documented_flow_twice() {
+    let _desktop = desktop_guard();
+    for _ in 0..2 {
+        let (_app, launched) = launch_window("Scenario replay", &["--controls"]);
+        let id = window_id(&launched);
+        let output = run(&["scenario", &id, "examples/scenario.json", "--json"]);
+        assert_eq!(output.status.code(), Some(0), "{}", output.stderr);
+        assert_eq!(output.stderr, "");
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.stdout).unwrap(),
+            serde_json::json!({"window_id": launched["window"]["id"], "steps": 6})
+        );
+    }
+}
+
+#[test]
+fn desktop_scenario_failed_assertion_leaves_save_untouched() {
+    let _desktop = desktop_guard();
+    let (_app, launched) = launch_window("Scenario failure", &["--controls"]);
+    let id = window_id(&launched);
+    let source = include_str!("../examples/scenario.json").replace("Cancel", "Missing");
+    let file = std::env::temp_dir().join(format!("gentle-view-{}.json", std::process::id()));
+    use std::io::Write;
+    fs::File::create_new(&file)
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    let output = run(&["scenario", &id, file.to_str().unwrap()]);
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, "");
+    assert_eq!(
+        output.stderr,
+        "gentle-view: step 2: assertion failed: expected button[name=\"Missing\"] to be present\n"
+    );
+    let save = run(&["find", &id, r#"button[name="Save"]"#]);
+    assert!(save.status.success(), "{}", save.stderr);
+}
+
 /// The colors `examples/test_window.rs` paints, in RGB.
 const TOP_LEFT: (u8, u8, u8) = (255, 0, 0);
 const MARKER: (u8, u8, u8) = (240, 180, 40);

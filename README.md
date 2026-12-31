@@ -28,10 +28,11 @@ today; everything else is on the [roadmap](#roadmap).
 | `gentle-view tree` | Read the UI Automation accessibility tree of a window, as an indented outline or nested JSON |
 | `gentle-view find` | Print every element a selector matches, with its bounds |
 | `gentle-view click --selector` / `invoke` | Click the middle of a matched element, or press it through its Invoke pattern |
+| `gentle-view scenario` | [Replay waits, assertions and invocations](docs/scenarios.md) against one window (CLI only) |
 | `gentle-view scroll` | Scroll with the mouse wheel, at the middle of the window or at a pixel |
 | `gentle-view mcp` | Serve the same capabilities as tools over the Model Context Protocol, so an agent drives a window and gets screenshots as images |
 
-`doctor` reports every capability as implemented. What a window's accessibility
+On Windows, `doctor` reports every capability as implemented. What a window's accessibility
 tree actually holds depends on how much the app annotates: a GPUI app built with
 AccessKit exposes its widgets, while a build without it may expose a single
 pane. The tool reads what the app exposes and never asks it to cooperate, so the
@@ -419,7 +420,26 @@ capabilities:
   capture: implemented
   input: implemented
   accessibility: implemented
+scope: Backend support only; desktop session and target window not checked.
+next steps:
+  window listing: Run `gentle-view windows` on the interactive desktop to find the target id.
+  launch: Check the program path and run `gentle-view launch -- <program>`.
+  focus/resize: Use the current window id for `gentle-view focus <id>` or `resize`.
+  capture: Restore a minimized window before running `gentle-view screenshot <id>`.
+  input: For foreground input, keep the target uncovered and leave the desktop alone.
+  accessibility: Run `gentle-view tree <id>` to check which controls the app exposes.
 ```
+
+`doctor` sends no input. `implemented` means the backend provides the operation,
+not that the desktop is unlocked or a particular app will accept it. For example,
+if a selector fails, inspect the target with `gentle-view tree <id>` even when
+accessibility is implemented.
+
+`doctor --json` includes the same `scope` and a `next_step` alongside each
+capability's `name` and `status`. An unsupported capability reads
+`not implemented yet` in text and `not_implemented_yet` in JSON. Run the flow on
+an interactive Windows desktop. A successful report exits `0` even when a
+capability is unsupported, so check `status` before relying on it.
 
 Exit codes: `0` on success, non-zero with a message on stderr on error.
 
