@@ -1,0 +1,6 @@
+[
+  { "action": "wait", "selector": "button[name=\"Save\"]", "state": "present", "timeout_ms": 5000 },
+  { "action": "invoke", "selector": "button[name=\"Save\"]" },
+  { "action": "wait", "selector": "button[name=\"Saved\"]", "state": "present", "timeout_ms": 5000 },
+  { "action": "screenshot", "name": "saved" }
+]

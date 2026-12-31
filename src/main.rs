@@ -5,6 +5,7 @@
 mod agent_marker;
 mod cooperate;
 mod scenario;
+mod visual_diff;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -77,6 +78,17 @@ enum Command {
         id: String,
         /// Client size as <width>x<height>, for example 1280x720.
         size: String,
+    },
+    /// Compare two equal-size RGBA8 screenshots without a desktop.
+    Diff {
+        base: String,
+        head: String,
+        /// Write the highlighted pixels to a new PNG file.
+        #[arg(long, value_name = "PNG")]
+        output: String,
+        /// Ignore absolute changes up to this value in each RGBA channel.
+        #[arg(long, default_value_t = 0, value_name = "0..255")]
+        tolerance: u8,
     },
     /// Capture a window as a PNG file.
     Screenshot {
@@ -183,12 +195,18 @@ enum Command {
         #[arg(long)]
         shared: bool,
     },
-    /// Run a JSON array of wait, assert and invoke steps against one window.
+    /// Run a JSON array of wait, assert, invoke and screenshot steps against one window.
     Scenario {
         /// Window id, from `gentle-view windows`.
         id: String,
         /// Scenario file, for example examples/scenario.json.
         file: PathBuf,
+        /// Directory for named screenshot steps (requires --size).
+        #[arg(long, value_name = "DIR")]
+        capture_dir: Option<PathBuf>,
+        /// Client size in physical pixels for screenshot steps.
+        #[arg(long, value_name = "WIDTHxHEIGHT")]
+        size: Option<String>,
     },
     /// Move the mouse to a point inside a window's client area.
     Hover {
@@ -347,9 +365,21 @@ fn run(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         }
-        Command::Scenario { id, file } => {
+        Command::Scenario {
+            id,
+            file,
+            capture_dir,
+            size,
+        } => {
             let handle = parse_window_id(&id)?;
-            let steps = scenario::run(backend.as_ref(), handle, &file)?;
+            let size = size.as_deref().map(parse_size).transpose()?;
+            let steps = scenario::run(
+                backend.as_ref(),
+                handle,
+                &file,
+                capture_dir.as_deref(),
+                size,
+            )?;
             if cli.json {
                 print_json(&serde_json::json!({"window_id": handle.0, "steps": steps}))
             } else {
@@ -405,6 +435,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         }
+        Command::Diff {
+            base,
+            head,
+            output,
+            tolerance,
+        } => visual_diff::run(&base, &head, &output, tolerance, cli.json),
         Command::Screenshot {
             id,
             output,

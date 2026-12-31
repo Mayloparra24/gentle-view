@@ -214,6 +214,57 @@ fn desktop_scenario_replays_the_documented_flow_twice() {
 }
 
 #[test]
+fn desktop_scenario_captures_saved_at_the_requested_size_without_overwriting() {
+    let _desktop = desktop_guard();
+    let (_app, launched) = launch_window("Scenario capture", &["--controls"]);
+    let id = window_id(&launched);
+
+    struct CaptureDir(PathBuf);
+    impl Drop for CaptureDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(self.0.join("saved.png"));
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "gentle-view-capture-{}-{}",
+        std::process::id(),
+        SCRATCH.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&path).unwrap();
+    let dir = CaptureDir(path);
+    let args = [
+        "scenario",
+        &id,
+        "examples/visual-scenario.json",
+        "--capture-dir",
+        dir.0.to_str().unwrap(),
+        "--size",
+        "640x480",
+        "--json",
+    ];
+    let output = run(&args);
+    assert_eq!(output.status.code(), Some(0), "{}", output.stderr);
+    assert_eq!(
+        serde_json::from_str::<Value>(&output.stdout).unwrap(),
+        json!({"window_id": launched["window"]["id"], "steps": 4})
+    );
+    let saved = dir.0.join("saved.png");
+    let bytes = fs::read(&saved).unwrap();
+    let image = decode_png_bytes(&bytes);
+    assert_eq!((image.width, image.height), (640, 480));
+
+    let retry = run(&args);
+    assert_eq!(retry.status.code(), Some(1));
+    assert_eq!(retry.stdout, "");
+    assert_eq!(
+        retry.stderr,
+        format!("gentle-view: step 4: {} already exists\n", saved.display())
+    );
+    assert_eq!(fs::read(saved).unwrap(), bytes);
+}
+
+#[test]
 fn desktop_scenario_failed_assertion_leaves_save_untouched() {
     let _desktop = desktop_guard();
     let (_app, launched) = launch_window("Scenario failure", &["--controls"]);
